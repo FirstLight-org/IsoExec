@@ -115,6 +115,19 @@ def state_link(cu: Sequence[int], cp: int, boundary_rank: int) -> int | None:
     return _interior(bounds, boundary_rank * local)
 
 
+def host_to_device(values, dtype, device):
+    """Host integers as a ``dtype`` tensor on ``device`` without a host sync: through pinned memory with a
+    non-blocking copy on CUDA (``torch.tensor(..., device="cuda")`` stages through pageable memory, a blocking
+    copy). The caching host allocator keeps the pinned block until the copy has run."""
+    import torch
+
+    device = torch.device(device)
+    host = torch.tensor(list(values), dtype=dtype)
+    if device.type != "cuda":
+        return host.to(device)
+    return host.pin_memory().to(device, non_blocking=True)
+
+
 @dataclass
 class ContiguousPlan:
     """One microbatch's contiguous CP layout as seen by one rank. Build with :meth:`build`."""
@@ -135,6 +148,7 @@ class ContiguousPlan:
     max_k: int  #: longest key range of a local piece
     #: Received tensors kept for a checkpoint region's recompute (see ``cp_transport``), by key.
     stash: dict = field(default_factory=dict, repr=False, compare=False)
+    #: Per-plan memo: device tensors by device, and host facts that cost a boundary walk (halo rows, verdicts).
     _device: dict = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
@@ -192,7 +206,13 @@ class ContiguousPlan:
             n = state_link(self.bounds, self.cp, boundary_rank)
             return 0 if n is None else min(width - 1, boundary_rank * self.local - self.bounds[n])
 
-        return rows(self.rank), rows(self.rank + 1)
+        # Kept per width: every conv call of the microbatch asks (once per layer, and again in its backward),
+        # and finding a cut's sequence walks the global boundaries (O(sequences) host work).
+        memo = f"halo@{width}"
+        hit = self._device.get(memo)
+        if hit is None:
+            hit = self._device[memo] = (rows(self.rank), rows(self.rank + 1))
+        return hit
 
     def halo_cu(self, width: int) -> tuple[int, ...]:
         """Local boundaries with the first piece extended by the incoming halo rows."""
@@ -219,9 +239,8 @@ class ContiguousPlan:
         key = str(device)
         hit = self._device.get(key)
         if hit is None:
-            local = torch.tensor(self.local_cu, dtype=torch.int32, device=device)
-            keys = local if self.key_cu == self.local_cu else torch.tensor(self.key_cu, dtype=torch.int32,
-                                                                           device=device)
+            local = host_to_device(self.local_cu, torch.int32, device)
+            keys = local if self.key_cu == self.local_cu else host_to_device(self.key_cu, torch.int32, device)
             hit = {"local_cu": local, "key_cu": keys, "local_cu_cpu": torch.tensor(self.local_cu, dtype=torch.int32)}
             declare_host_boundaries(local, self.local_cu)
             if keys is not local:
@@ -236,7 +255,7 @@ class ContiguousPlan:
         key = f"halo{width}@{device}"
         hit = self._device.get(key)
         if hit is None:
-            hit = torch.tensor(self.halo_cu(width), dtype=torch.int32, device=device)
+            hit = host_to_device(self.halo_cu(width), torch.int32, device)
             self._device[key] = hit
         return hit
 
@@ -316,6 +335,7 @@ __all__ = [
     "declare_host_boundaries",
     "host_boundaries",
     "kv_transfers",
+    "host_to_device",
     "plan_for",
     "register_plan",
     "require_plan",

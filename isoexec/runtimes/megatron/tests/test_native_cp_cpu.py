@@ -144,16 +144,19 @@ def test_gdn_core_without_a_state_hand_off_is_refused():
     assert ContextParallelBindingError
 
 
-@pytest.mark.parametrize("arch,cp,expected", [("sm90", 2, "contiguous"), ("sm90", 8, "contiguous"),
-                                              ("sm100", 2, "zigzag"), ("sm100", 4, None)])
-def test_one_cp_layout_per_model(monkeypatch, arch, cp, expected):
-    """Contiguous wherever every attention/GDN kernel has its contiguous form (sm90: trainer_core_qk and the
-    recurrent state hand-off), else #190's zigzag at CP=2 (gqa_sm100 owner tiles + head-wise GDN)."""
+@pytest.mark.parametrize("kernel", ["recurrent", "cpr"])
+@pytest.mark.parametrize("arch,cp,expected", [("sm90", 2, "contiguous"), ("sm90", 4, "contiguous"),
+                                              ("sm90", 8, "contiguous"), ("sm100", 2, "zigzag"),
+                                              ("sm100", 4, None)])
+def test_one_cp_layout_per_model(monkeypatch, arch, cp, expected, kernel):
+    """Contiguous wherever every attention/GDN kernel has its contiguous form (sm90: trainer_core_qk and a
+    GDN state hand-off -- the recurrent core's, or CPR's at chunk-aligned cuts), else #190's zigzag at CP=2
+    (gqa_sm100 owner tiles + head-wise GDN)."""
     from isoexec.ops import _dispatch
-    from isoexec.runtimes.context_parallel import select_cp_layout
+    from isoexec.runtimes.context_parallel import cp_cut_alignment, select_cp_layout
 
     monkeypatch.setattr(_dispatch, "ARCH", arch)
-    monkeypatch.setenv("ISOEXEC_GDN_KERNEL", "recurrent")
+    monkeypatch.setenv("ISOEXEC_GDN_KERNEL", kernel)
     root = nn.Module()
     root.attn, root.gdn = _attention(), _gdn()
     graph = fx.Graph()
@@ -165,6 +168,9 @@ def test_one_cp_layout_per_model(monkeypatch, arch, cp, expected):
             select_cp_layout(gm, cp=cp)
     else:
         assert select_cp_layout(gm, cp=cp) == expected
+    if arch == "sm90":
+        # the host pads so every cut lands on a CPR chunk boundary; the recurrent core takes any cut
+        assert cp_cut_alignment(gm) == (64 if kernel == "cpr" else 1)
 
 
 @pytest.mark.parametrize("arch,cp,required,expected", [

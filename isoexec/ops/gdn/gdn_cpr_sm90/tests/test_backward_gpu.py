@@ -77,6 +77,112 @@ def test_backward_agrees_with_fla_chunk(save_states):
         assert (got.double() - w).abs().max().item() <= 5e-2 * max(w.abs().max().item(), 1e-30), f"d{name}"
 
 
+# (real rows, trailing padding rows) per sequence: one chunk, a tail in the last of several chunks, the pmatrix
+# contiguous-CP shards (891 + 5, 893 + 3 -> 896), and a tail that fills whole chunks after a partial one
+PADDED = {"one-chunk": [(61, 3)], "cp-shards": [(891, 5), (893, 3)], "long-tail": [(37, 27), (70, 122)],
+          "aligned": [(64, 64), (1, 63)]}
+
+
+def _padded_grads(real_pad, save_states, stateful, seed=41, hk=2, hv=4):
+    """The gradients of a padded pack whose output cotangent is exactly zero on every padding row."""
+    lanes = [n + p for n, p in real_pad]
+    d = make(lanes, hk, hv, seed=seed)
+    g = torch.Generator(device=DEV).manual_seed(seed + 1)
+    do = (torch.randn(sum(lanes), hv, 128, device=DEV, generator=g) * 0.01).to(BF)
+    pad = torch.zeros(sum(lanes), dtype=torch.bool, device=DEV)
+    for start, (n, p) in zip(d["cu"], real_pad):
+        pad[start + n:start + n + p] = True
+    do[pad] = 0
+    leaves = [d[n].detach().clone().requires_grad_(True) for n in NAMES]
+    if stateful:
+        from isoexec.ops.gdn.gdn_cpr_sm90.integration import gdn_cpr_sm90_stateful
+
+        o, _ = gdn_cpr_sm90_stateful(*leaves, cu_seqlens=d["cut"], lengths=lanes)
+    else:
+        o = gdn_cpr_sm90_core(*leaves, d["cut"], save_states=save_states)
+    return d, do, pad, torch.autograd.grad(o, leaves, do)
+
+
+@pytest.mark.parametrize("path", ["recompute", "save", "stateful"])
+@pytest.mark.parametrize("pack", list(PADDED))
+def test_rows_after_the_last_cotangent_get_exactly_zero_gradients(pack, path):
+    """A row with no cotangent at or after it in its sequence (host padding: TP / contiguous-CP packing) has an
+    exactly zero gradient in every token input, the gate included.
+
+    FLA's reverse scan of the gate gradient returns ``sum(s) - cumsum(s)`` there, a rounding residue of ~1e-7
+    of the chunk's sum instead of 0 (``fla_backward.reverse_cumsum``). A layer below then receives a cotangent on
+    the padding rows, and its convolution taps and last chunk carry it into real rows: the 35B contiguous-CP
+    input gradients would differ from CP=1's (unpadded) on the rows of each sequence's last chunk, and after one
+    attention layer on every row."""
+    _, _, pad, grads = _padded_grads(PADDED[pack], save_states=path == "save", stateful=path == "stateful")
+    for name, got in zip(NAMES[:5], grads):
+        tail = got[pad]
+        assert not bool(tail.ne(0).any()), (
+            f"d{name}: {int(tail.ne(0).sum())}/{tail.numel()} nonzero elements on padding rows, max "
+            f"{float(tail.float().abs().max()):.3g} (real max {float(got[~pad].float().abs().max()):.3g})")
+
+
+@pytest.mark.parametrize("save_states", [False, True], ids=["recompute", "save"])
+@pytest.mark.parametrize("pack", list(PADDED))
+def test_padding_rows_do_not_change_a_real_rows_gradient_bits(pack, save_states):
+    """The real rows of a padded pack get the unpadded pack's gradient bits (zero cotangent on the padding)."""
+    real_pad = PADDED[pack]
+    d, do, pad, padded = _padded_grads(real_pad, save_states=save_states, stateful=False)
+    keep = ~pad
+    leaves = [d[n][keep].detach().clone().requires_grad_(True) for n in NAMES[:5]]
+    leaves += [d[n].detach().clone().requires_grad_(True) for n in NAMES[5:]]
+    cu = [0]
+    for n, _ in real_pad:
+        cu.append(cu[-1] + n)
+    from isoexec.ops.gdn.gdn_cpr_sm90.tests._fixtures import cut
+
+    o = gdn_cpr_sm90_core(*leaves, cut(cu), save_states=save_states)
+    plain = torch.autograd.grad(o, leaves, do[keep])
+    for name, got, want in zip(NAMES[:5], padded, plain):
+        assert bitwise_equal(got[keep], want), f"d{name}"
+
+
+@pytest.mark.parametrize("lanes", [[64], [61], [1], [891, 893], [37, 70, 200, 1, 129, 64], [4096, 33]])
+@pytest.mark.parametrize("heads", [4, 32])
+def test_one_launch_reverse_scan_is_flas_scan_with_exact_zeros(lanes, heads):
+    """``reverse_cumsum`` (one launch of ``reverse_scan.exact_reverse_scan_kernel``) against the recipe written with
+    FLA's own kernel (``reverse_cumsum_fla``: the scan, then the scan of the addends' 0/1 mask), bit for bit: every
+    row with a nonzero addend at or after it in its chunk has the bits of FLA's kernel, every other row is +0.0.
+    Addends over nine decades, with zero tails (whole chunks too), interior zeros and -0.0."""
+    from isoexec.ops.gdn.gdn_cpr_sm90 import fla_backward
+    from isoexec.ops.gdn.gdn_cpr_sm90.tests._fixtures import cut
+
+    F = fla_backward.load()
+    cu = [0]
+    for n in lanes:
+        cu.append(cu[-1] + n)
+    cu_dev = cut(cu).long()
+    chunks = F.prepare_chunk_indices(cu_dev, 64, cu_seqlens_cpu=cu_dev.cpu())
+    g = torch.Generator(device=DEV).manual_seed(7 * len(lanes) + heads)
+    T = cu[-1]
+    for trial in range(8):
+        s = torch.randn(1, T, heads, device=DEV, generator=g)
+        s = s * torch.pow(10.0, torch.randint(-6, 4, (1, T, heads), device=DEV, generator=g).float())
+        if trial % 2:   # a zero tail per sequence and head: from a random row to the sequence's end
+            for start, n in zip(cu, lanes):
+                first = torch.randint(0, n + 1, (heads,), device=DEV, generator=g)
+                dead = torch.arange(n, device=DEV)[:, None] >= first[None, :]
+                s[0, start:start + n][dead] = 0
+        if trial % 4 >= 2:  # interior zeros, some of them negative
+            hole = torch.rand(1, T, heads, device=DEV, generator=g) < 0.3
+            s[hole] = 0
+            s[hole & (torch.rand(1, T, heads, device=DEV, generator=g) < 0.5)] = -0.0
+        s = s.contiguous()
+        got = fla_backward.reverse_cumsum(F, s, cu_dev, chunks)
+        want = fla_backward.reverse_cumsum_fla(F, s, cu_dev, chunks)
+        assert bitwise_equal(got, want), f"trial {trial}: {int((got != want).sum())} elements differ"
+        raw = fla_backward._reverse_scan(F, s, cu_dev, chunks)
+        dead = got.ne(raw)
+        assert not bool(got[dead].ne(0).any()) and not bool(torch.signbit(got[dead]).any())
+        if trial % 2:
+            assert bool(dead.any()) or T <= 2, "the zero tails must exercise the exact zeros"
+
+
 def test_forward_bits_do_not_depend_on_grad_mode():
     lanes, hv = [16, 9, 70], 4
     d = make(lanes, 2, hv, seed=33)

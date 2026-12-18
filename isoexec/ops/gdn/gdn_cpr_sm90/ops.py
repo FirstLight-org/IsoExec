@@ -90,6 +90,19 @@ def _s_index() -> torch.Tensor:
 
 
 @lru_cache(None)
+def _s_index_on(device: torch.device) -> torch.Tensor:
+    """:func:`_s_index` on ``device``, copied once per device: a fresh host-to-device copy of a pageable host index
+    on every :attr:`CprState.S` read is a blocking copy (a host sync in the trainer's CP hand-off)."""
+    return _s_index().to(device)
+
+
+@lru_cache(None)
+def _s_inverse_on(device: torch.device) -> torch.Tensor:
+    """The inverse permutation of :func:`_s_index` on ``device`` (:meth:`CprState.set_S`), built once per device."""
+    return torch.argsort(_s_index()).to(device)
+
+
+@lru_cache(None)
 def _kb_index() -> torch.Tensor:
     """Storage offset of k^ element (i, d) in a Wide<64> image (csrc/tile.cuh): two 64-column halves of
     64 rows, chunk c of row i at chunk position c ^ (i & 7)."""
@@ -146,7 +159,7 @@ class CprState:
         csrc/state.cuh): ``sh`` = rn(S), the low 16 bits ``lo`` and a tie bit, in the A-fragment image order; this
         is the exact decode (``decode_state``). Write through :meth:`set_S`."""
         return decode_state(self._raw("sh", torch.int16), self._raw("lo", torch.int16), self._tie_bits())[
-            :, :, _s_index().to(self.data.device)].view(self.rows, self.hv, D, D)
+            :, :, _s_index_on(self.data.device)].view(self.rows, self.hv, D, D)
 
     def _raw(self, name: str, dtype) -> torch.Tensor:
         return self._section(name, D * D * 2, dtype, (D * D,))
@@ -159,7 +172,7 @@ class CprState:
 
     def set_S(self, idx, value: torch.Tensor) -> None:
         """Store fp32 [n, hv, 128, 128] ``value`` as the boundary state of rows ``idx`` (encoded, exactly)."""
-        inv = torch.argsort(_s_index()).to(self.data.device)
+        inv = _s_inverse_on(self.data.device)
         img = value.to(torch.float32).reshape(*value.shape[:-2], D * D)[..., inv]
         b, lo, tie = encode_state(img)
         self._raw("sh", torch.int16)[idx] = b
@@ -171,7 +184,7 @@ class CprState:
         """bf16 [P, hv, 128, 128]: S^ = rn(S), the operand every decode step reads (a copy; stored as the mma
         A-fragment image)."""
         raw = self._raw("sh", torch.bfloat16)
-        return raw[:, :, _s_index().to(self.data.device)].view(self.rows, self.hv, D, D)
+        return raw[:, :, _s_index_on(self.data.device)].view(self.rows, self.hv, D, D)
 
     def _image(self, name: str, index: torch.Tensor, shape) -> torch.Tensor:
         """A bf16 buffer stored as a shared-memory tile image, gathered into its logical layout (a copy)."""
@@ -228,7 +241,7 @@ class CprState:
         """Start ``slots`` at position 0 from the fp32 [n, hv, 128, 128] initial states ``S0``."""
         idx = slots.long()
         self.set_S(idx, S0)
-        self.pos[idx] = 0
+        self.pos.index_fill_(0, idx, 0)  # ``pos[idx] = 0`` would upload the scalar from pageable memory (a host sync)
 
 
 def _check_inputs(q, k, v, a, b):
@@ -462,8 +475,15 @@ def prefill(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, state=None, slot_in=No
     return out
 
 
-def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=False, cu_seqlens_cpu=None):
-    """Stateless prefill with backward intermediates in FLA's layouts; output bits match ``prefill``.
+def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=False, cu_seqlens_cpu=None,
+                    state=None, slot_in=None, slot_out=None):
+    """Prefill with backward intermediates in FLA's layouts; output bits match ``prefill``.
+
+    Stateless by default. With ``state``/``slot_in``/``slot_out`` (as for :func:`prefill`) sequence ``n``
+    continues from ``state[slot_in[n]]`` and leaves its state in ``state[slot_out[n]]``; every input record
+    must sit at a chunk boundary (position = 0 mod 64, e.g. :meth:`CprState.load_initial`), because the saves
+    are laid out in chunks anchored at each sequence's first token of the call. The kernel traps on a record
+    in the middle of a chunk. This is the context-parallel state hand-off (``integration.gdn_core_stateful``).
 
     Returns ``(out, saved)``; ``saved`` holds ``qn``, ``kn`` [T, hk, 128] bf16 (l2-normalized, ``qn``
     without the attention scale), ``q_rstd``, ``k_rstd`` [T, hk] fp32 (inverse norms), ``v`` [T, hv, 128]
@@ -487,8 +507,16 @@ def trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, *, save_states=Fa
                  **{name: torch.empty(*(shape if save_states else (0,)), device=dev, dtype=torch.bfloat16) for name, shape in (
                      ("w", (T, hv, 128)), ("h", (T // 64 + max(n, 0), hv, 128, 128)),
                      ("v_new", (T, hv, 128)))})
+    if state is not None:
+        _check_state(state, hv, dev)
+        slot_in = _check_slots("slot_in", slot_in, n, dev)
+        slot_out = slot_in if slot_out is None else _check_slots("slot_out", slot_out, n, dev)
+    elif slot_in is not None or slot_out is not None:
+        raise ValueError("gdn_cpr_sm90: slots given without a state pool")
     if n > 0 and T > 0:
-        extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(), None, None, None, out, SCALE, 0,
+        # The input records sit at chunk boundaries, so the stateless chunk bound holds for a stateful call too.
+        extension().prefill(q, k, v, a, b, A, dt, cu_seqlens.contiguous(),
+                            None if state is None else state.data, slot_in, slot_out, out, SCALE, 0,
                             _max_chunks(cu_seqlens_cpu, n, T, False), list(saved.values()), _SCHEDULE,
                             choose_prefill_mode(n, T, hv, cu_seqlens_cpu))
         _CALLS["trainer_forward"] += 1

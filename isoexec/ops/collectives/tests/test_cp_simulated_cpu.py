@@ -210,3 +210,237 @@ def test_missing_plan_refuses():
     q = torch.zeros(4, HQ, D)
     with pytest.raises(CpPlanError, match="no contiguous CP plan"):
         core(q, q[:, :HK], q[:, :HK], torch.tensor([0, 4], dtype=torch.int32), 4, 1.0)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A chunked core's hand-off contract (the sm90 CPR core's shape: a two-part state, chunk-aligned cuts, host
+# boundaries), on the reference recurrence. The production CPR core is ops/gdn/gdn_cpr_sm90/tests/test_cp_handoff_gpu.py.
+# ---------------------------------------------------------------------------------------------------------------
+CHUNK = 4
+
+
+def chunked_ref_stateful(q, k, v, alpha, beta, A_log, dt_bias, *, cu_seqlens, lengths, h0=None, want_last=False,
+                         cu_seqlens_cpu=None):
+    """``ref_gdn_core_stateful`` behind CPR's contract: state ``[2, hv, dv, dk]`` (two copies of one state: the
+    forward reads half 0, half 1 is what a backward chain would read), cuts at multiples of CHUNK, and the plan's
+    host boundaries handed in."""
+    assert cu_seqlens_cpu is not None and cu_seqlens_cpu.device.type == "cpu"
+    assert [b - a for a, b in zip(cu_seqlens_cpu.tolist(), cu_seqlens_cpu.tolist()[1:])] == list(lengths)
+    o, last = ref_gdn_core_stateful(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens=cu_seqlens, lengths=lengths,
+                                    h0=None if h0 is None else h0[0], want_last=want_last)
+    return o, (torch.stack((last, last)) if want_last else None)
+
+
+chunked_ref_stateful.state_shape = lambda q, v: (2, v.shape[-2], v.shape[-1], q.shape[-1])
+chunked_ref_stateful.cut_alignment = CHUNK
+chunked_ref_stateful.takes_host_boundaries = True
+
+
+def _chunked_gdn(world: World, q, k, v, a, b, A_log, dt_bias, dout):
+    cores = [make_cp_gdn_core(chunked_ref_stateful, transport_factory=world.transport(r), cp=world.cp, rank=r,
+                              site="layer.gdn.core") for r in range(world.cp)]
+    leaves = [[t[world.rows(r)].detach().clone().requires_grad_(True) for t in (q, k, v, a, b)]
+              for r in range(world.cp)]
+    params = [A_log.detach().clone().requires_grad_(True), dt_bias.detach().clone().requires_grad_(True)]
+    outs = [cores[r](*leaves[r], *params, world.cus[r]) for r in range(world.cp)]
+    for r in reversed(range(world.cp)):
+        torch.autograd.backward(outs[r], dout[world.rows(r)])
+    return torch.cat([o.detach() for o in outs]), [torch.cat([lv[i].grad for lv in leaves]) for i in range(5)]
+
+
+def _chunked_cu(cp, seed, tp=1):
+    from isoexec.integrations.verl.thd import padded_lengths
+
+    rng = random.Random(seed)
+    lengths = [rng.randint(1, 23) for _ in range(rng.randint(2, 5))]
+    lengths[rng.randrange(len(lengths))] = rng.randint(30, 70)  # spans several ranks
+    cu = [0]
+    for n in padded_lengths(lengths, tp=tp, cp=cp, cut_align=CHUNK):
+        cu.append(cu[-1] + n)
+    return cu
+
+
+def _qkv_inputs(total, seed):
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randn(total, GK, DK, generator=g), torch.randn(total, GK, DK, generator=g),
+            torch.randn(total, GV, DV, generator=g), torch.randn(total, GV, generator=g),
+            torch.randn(total, GV, generator=g), torch.randn(GV, generator=g) * 0.3,
+            torch.randn(GV, generator=g) * 0.3, torch.randn(total, GV, DV, generator=g))
+
+
+@pytest.mark.parametrize("cp", [2, 3, 4, 8])
+def test_chunked_core_hand_off_at_aligned_cuts(cp):
+    cu = _chunked_cu(cp, seed=200 + cp)
+    inputs = _qkv_inputs(cu[-1], seed=cp)
+    ref_out, ref_grads = _chunked_gdn(World(cu, 1), *inputs)
+    out, grads = _chunked_gdn(World(cu, cp), *inputs)
+    assert torch.equal(out, ref_out)
+    _close(grads, ref_grads)
+
+
+def test_chunked_core_refuses_a_mid_chunk_cut():
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+
+    cu = [0, 10]  # cp=2 cuts at offset 5, not a multiple of CHUNK
+    with pytest.raises(CpPlanError, match=f"multiple of {CHUNK} tokens"):
+        _chunked_gdn(World(cu, 2), *_qkv_inputs(cu[-1], seed=0))
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+@pytest.mark.parametrize("cp", [2, 3, 4, 8])
+@pytest.mark.parametrize("align", [1, 4, 64])
+def test_padding_puts_every_cut_on_the_alignment(tp, cp, align):
+    """verl's packing with ``cut_align``: every sequence a multiple of lcm(tp*cp, align), the stream of cp*align
+    and tp*cp, so every rank boundary is a sequence start or an aligned in-sequence offset; no real row moves."""
+    import math
+
+    from isoexec.integrations.verl.thd import padded_lengths
+    from isoexec.ops.collectives.cp_contiguous import ContiguousPlan
+    from isoexec.ops.gdn.cp import require_aligned_cuts
+
+    rng = random.Random(tp * 100 + cp * 10 + align)
+    for _ in range(20):
+        lengths = [rng.randint(1, 300) for _ in range(rng.randint(1, 6))]
+        padded = padded_lengths(lengths, tp=tp, cp=cp, cut_align=align)
+        assert all(p >= n for p, n in zip(padded, lengths))
+        assert all(p % math.lcm(tp * cp, align) == 0 for p in padded[:-1])
+        assert sum(padded) % (tp * cp) == 0 and sum(padded) % (cp * align) == 0
+        if align == 1:
+            assert padded == [n + (-n) % (tp * cp) for n in lengths]  # unchanged for the recurrent core
+        cu = [0]
+        for n in padded:
+            cu.append(cu[-1] + n)
+        for rank in range(cp):
+            require_aligned_cuts(ContiguousPlan.build(cu, cp, rank), align, site="test")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The backward messages pair for every requires_grad pattern, and a misaligned cut anywhere in the microbatch
+# is refused by every rank (before any message), not only by the cut's two ranks.
+# ---------------------------------------------------------------------------------------------------------------
+_CORE_INPUTS = ("q", "k", "v", "a", "b", "A_log", "dt_bias")
+_FREEZE = {
+    "A_log only (v frozen)": ("A_log",),
+    "A_log and dt_bias": ("A_log", "dt_bias"),
+    "dt_bias only": ("dt_bias",),
+    "q only": ("q",),
+    "v only": ("v",),
+    "a and b": ("a", "b"),
+    "everything": _CORE_INPUTS,
+    "nothing": (),
+}
+
+
+def _frozen_chunked_gdn(world: World, inputs, train):
+    *tensors, dout = inputs
+    cores = [make_cp_gdn_core(chunked_ref_stateful, transport_factory=world.transport(r), cp=world.cp, rank=r,
+                              site="layer.gdn.core") for r in range(world.cp)]
+    params = {n: t.detach().clone().requires_grad_(n in train) for n, t in zip(_CORE_INPUTS[5:], tensors[5:])}
+    leaves = [{n: t[world.rows(r)].detach().clone().requires_grad_(n in train)
+               for n, t in zip(_CORE_INPUTS[:5], tensors[:5])} for r in range(world.cp)]
+    outs = [cores[r](*(leaves[r][n] for n in _CORE_INPUTS[:5]), params["A_log"], params["dt_bias"], world.cus[r])
+            for r in range(world.cp)]
+    assert all(o.requires_grad == bool(train) for o in outs)
+    for r in reversed(range(world.cp)):
+        if outs[r].requires_grad:
+            torch.autograd.backward(outs[r], dout[world.rows(r)])
+    unpaired = {pair: len(q) for pair, q in world.box.items() if q}
+    assert not unpaired, f"messages left unconsumed: {unpaired}"
+    grads = {n: (torch.cat([lv[n].grad for lv in leaves]) if n in leaves[0] else params[n].grad) for n in train}
+    return torch.cat([o.detach() for o in outs]), grads
+
+
+@pytest.mark.parametrize("freeze", sorted(_FREEZE))
+@pytest.mark.parametrize("cp", [2, 4])
+def test_backward_messages_pair_for_every_requires_grad_pattern(cp, freeze):
+    """Each link's sender waits for a cotangent exactly when its core output requires grad, i.e. when ANY core
+    input does. The receiver must register its backward send under the same condition: anchoring it on ``v`` would
+    leave ``v`` frozen + ``A_log`` trainable with a send missing (MailboxTransport: 'no message'; NCCL: a hang)."""
+    train = _FREEZE[freeze]
+    seed = 300 + cp
+    while not any(ContiguousPlan.build(_chunked_cu(cp, seed), cp, r).send_next for r in range(cp)):
+        seed += 1  # a microbatch where a sequence crosses a cut (a state link exists)
+    cu = _chunked_cu(cp, seed)
+    inputs = _qkv_inputs(cu[-1], seed=cp)
+    ref_out, ref_grads = _frozen_chunked_gdn(World(cu, 1), inputs, train)
+    out, grads = _frozen_chunked_gdn(World(cu, cp), inputs, train)
+    assert torch.equal(out, ref_out)
+    _close([grads[n] for n in train], [ref_grads[n] for n in train])
+
+
+def test_every_rank_refuses_a_misaligned_cut_anywhere():
+    """[0, 20, 128, 256] at CP 4 / chunk 64: the cut between ranks 0 and 1 is at offset 64 - 20 = 44 of sequence 1.
+    Ranks 2 and 3 hold only aligned links of their own but must refuse too (from the global boundaries, with no
+    message), or they enter the hand-off and wait on ranks that refused."""
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+    from isoexec.ops.gdn.cp import misaligned_cuts, require_aligned_cuts
+
+    cu = [0, 20, 128, 256]
+    verdicts = []
+    for rank in range(4):
+        plan = ContiguousPlan.build(cu, 4, rank)
+        verdicts.append(tuple(misaligned_cuts(plan, 64)))
+        with pytest.raises(CpPlanError, match="ranks 0 and 1 is at in-sequence offset 44"):
+            require_aligned_cuts(plan, 64, site="test")
+    assert len(set(verdicts)) == 1 and len(verdicts[0]) == 1  # one identical verdict on every rank
+
+
+def test_a_misaligned_cut_refuses_before_any_message():
+    """The production wrapper refuses on every rank before its first send/receive (the mailbox stays empty)."""
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+
+    # cp=3, 8 rows per rank: the cut at row 8 is at offset 6 of sequence 1 (misaligned for CHUNK 4), the cut at
+    # row 16 at offset 4 of sequence 2 (aligned): rank 2's own link is aligned
+    cu = [0, 2, 12, 24]
+    inputs = _qkv_inputs(cu[-1], seed=0)
+    world = World(cu, 3)
+    for r in reversed(range(3)):
+        core = make_cp_gdn_core(chunked_ref_stateful, transport_factory=world.transport(r), cp=3, rank=r,
+                                site="layer.gdn.core")
+        with pytest.raises(CpPlanError, match="ranks 0 and 1 is at in-sequence offset 6"):
+            core(*(t[world.rows(r)] for t in inputs[:5]), inputs[5], inputs[6], world.cus[r])
+    assert not any(world.box.values())
+
+
+def test_the_alignment_verdict_is_computed_once_per_plan(monkeypatch):
+    """Every GDN layer of a microbatch asks for the verdict (``cp_core``). Checking every cut of the microbatch walks
+    the global boundaries, O(cp * sequences) host work, so the plan keeps the verdict: later layers read it."""
+    from isoexec.ops.collectives import cp_contiguous
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+    from isoexec.ops.gdn.cp import misaligned_cuts, require_aligned_cuts
+
+    good, bad = ContiguousPlan.build([0, 64, 256], 4, 2), ContiguousPlan.build([0, 20, 128, 256], 4, 2)
+    walks = []
+    real = cp_contiguous.state_link
+    monkeypatch.setattr(cp_contiguous, "state_link", lambda *a: walks.append(a[2]) or real(*a))
+    for _ in range(3):  # three layers
+        require_aligned_cuts(good, 64, site="test")
+        with pytest.raises(CpPlanError, match="offset 44"):
+            require_aligned_cuts(bad, 64, site="test")
+    assert walks == [1, 2, 3, 1, 2, 3]  # each plan walked its three cuts once
+    assert misaligned_cuts(bad, 4) == [] and len(misaligned_cuts(bad, 64)) == 1  # one verdict per alignment
+    first = misaligned_cuts(bad, 64)
+    first.clear()  # a caller's copy: the kept verdict is not aliased
+    assert len(misaligned_cuts(bad, 64)) == 1
+
+
+def test_halo_rows_are_computed_once_per_plan_and_width(monkeypatch):
+    """``plan.halo(width)`` is asked by every conv call of the microbatch; it walks the boundaries once per width."""
+    from isoexec.ops.collectives import cp_contiguous
+
+    cu = [0, 12, 40, 48, 64, 96]
+    plans = [ContiguousPlan.build(cu, 4, r) for r in range(4)]
+    expected = {w: [p.halo(w) for p in plans] for w in (2, 4, 30)}
+    fresh = [ContiguousPlan.build(cu, 4, r) for r in range(4)]
+    walks = []
+    real = cp_contiguous.state_link
+    monkeypatch.setattr(cp_contiguous, "state_link", lambda *a: walks.append(a[2]) or real(*a))
+    for _ in range(3):  # three layers
+        for w in (2, 4, 30):
+            assert [p.halo(w) for p in fresh] == expected[w]
+    assert len(walks) == 2 * 4 * 3  # two links per rank, four ranks, three widths: once each
+    # cuts at rows 24 (offset 12 of sequence 1), 48 (a sequence start) and 72 (offset 8 of sequence 4)
+    assert expected[4] == [(0, 3), (3, 0), (0, 3), (3, 0)]  # capped by the width
+    assert expected[30] == [(0, 12), (12, 0), (0, 8), (8, 0)]  # capped by the rows since the sequence start
+    with pytest.raises(cp_contiguous.CpPlanError):
+        fresh[0].halo(0)
