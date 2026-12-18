@@ -1,0 +1,380 @@
+{
+ "format": "isoexec-hetero-trace-report",
+ "version": 1,
+ "status": "pass",
+ "comparison": {
+  "sequences_compared": 320,
+  "sequences_in_bundle": 320,
+  "tokens_compared": 106008,
+  "tokens_in_bundle": 106008,
+  "complete": true,
+  "mismatches": 0,
+  "mismatching_sequences": 0,
+  "first_mismatches": [],
+  "max_abs_diff": 0.0,
+  "nonfinite_trainer": 0,
+  "bitwise_equal": true,
+  "status": "pass"
+ },
+ "ranks_agree": true,
+ "passes_bitwise_same": true,
+ "bundle": {
+  "manifest_sha256": "0648369209b565c4cacf3ec423b459f3d391cae5826dbc1d663ec5a2d524808d",
+  "host": "k-8323a1e90000",
+  "side": "sm90_100",
+  "devices": [
+   "NVIDIA H100 80GB HBM3"
+  ],
+  "isoexec": {
+   "commit": "90bfeab19641ced2de32e8dbc35b267946fcc2b5",
+   "isoexec_tree": "83c4dc7a54a5e215eef3aaf859d6b67bef65ad1f",
+   "isoexec_dirty": false,
+   "root": "/mnt/local_storage/work/hetero-trace-pr"
+  },
+  "parallelism": {
+   "tensor_parallel_size": 4,
+   "pipeline_parallel_size": 1,
+   "data_parallel_size": 1,
+   "enable_expert_parallel": false,
+   "prefill_context_parallel_size": 1,
+   "decode_context_parallel_size": 1,
+   "distributed_executor_backend": "mp",
+   "world_size": 4
+  },
+  "sampling": {
+   "temperature": 1.0,
+   "top_p": 1.0,
+   "top_k": 0,
+   "logprobs": 0,
+   "logprobs_mode": "raw_logprobs",
+   "score_temperature": 1.0,
+   "seed": "seed_base + sequence index",
+   "seed_base": 0,
+   "max_tokens": 1024,
+   "ignore_eos": false,
+   "stop_token_ids": [
+    248044,
+    248046
+   ],
+   "max_num_seqs": 128
+  },
+  "counts": {
+   "sequences": 320,
+   "prompt_tokens": 41890,
+   "generated_tokens": 106008,
+   "max_prompt_tokens": 182,
+   "max_generated_tokens": 1024,
+   "prompts": 64,
+   "samples_per_prompt": 5
+  }
+ },
+ "trainer": {
+  "host": "catalyst-fleet1.cs.cmu.edu",
+  "python": "3.12.13",
+  "versions": {
+   "torch": "2.14.0+cu130",
+   "vllm": "0.33.0",
+   "megatron-core": "0.21.0+ed9c2c8c1",
+   "megatron-bridge": "0.8.0+7171584b",
+   "transformer-engine": "2.19.0",
+   "transformers": "5.22.0",
+   "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+   "numpy": "2.3.5",
+   "triton": "3.8.0",
+   "nvidia-nccl-cu13": "2.30.7"
+  },
+  "side": "sm100_90",
+  "twin_side": "sm90_100",
+  "fell_back": {},
+  "op_class_record": {
+   "twin_class": "hetero.sm90_100+sm100_90",
+   "recipes": {
+    "attention.core.gqa": {
+     "recipe": "hetero_attn_segtree_v2",
+     "impl": "hetero_attn_segtree_v2",
+     "version": 2,
+     "digest": "45afb8143c8d907be5c2bc85"
+    },
+    "attention.gate": {
+     "recipe": "hetero_sigmoid_gate_v1",
+     "impl": "hetero_sigmoid_gate_v1",
+     "version": 1,
+     "digest": "c17eff6abfe045593cf3e6ab"
+    },
+    "conv.short": {
+     "recipe": "hetero_conv_v1",
+     "impl": "hetero_conv_v1",
+     "version": 1,
+     "digest": "7a17770fd6d235b96354dfe7"
+    },
+    "embed.lookup": {
+     "recipe": "hetero_embed_lookup_eager_v1",
+     "impl": "eager",
+     "version": 1,
+     "digest": "94404201bc800219a91f490e"
+    },
+    "gdn": {
+     "recipe": "hetero_gdn_cpr_v1",
+     "impl": "hetero_gdn_cpr_v1",
+     "version": 1,
+     "digest": "cd7230dd85ad8fe9c24755e6"
+    },
+    "logprobs": {
+     "recipe": "hetero_online_leaf8_v1",
+     "impl": "hetero_online_leaf8_v1",
+     "version": 1,
+     "digest": "1fca7c2e071bee4ae5119001"
+    },
+    "logprobs.draw": {
+     "recipe": "hetero_gumbel_lowcol_v2",
+     "impl": "hetero_gumbel_lowcol_v2",
+     "version": 2,
+     "digest": "1d774fe9426f61366a9b3d25"
+    },
+    "mlp.act": {
+     "recipe": "hetero_silu_mul_v1",
+     "impl": "hetero_silu_mul_v1",
+     "version": 1,
+     "digest": "2af82e2aaa5cafa15e047843"
+    },
+    "mm": {
+     "recipe": "hetero_gemm_segtree_v1",
+     "impl": "hetero_gemm_segtree_v1",
+     "version": 1,
+     "digest": "b146c86d2b940aaad7f1a46f"
+    },
+    "norms.gated_out": {
+     "recipe": "hetero_rms_lanes32_v1",
+     "impl": "hetero_rms_v1",
+     "version": 1,
+     "digest": "cc4822a51e2f445bfd71fcaa"
+    },
+    "norms.qk": {
+     "recipe": "hetero_qk_norm_rope_v1",
+     "impl": "hetero_qk_norm_rope_v1",
+     "version": 1,
+     "digest": "d06f4d1c99f05371f8585bd5"
+    },
+    "norms.rms": {
+     "recipe": "hetero_rms_lanes32_v1",
+     "impl": "hetero_rms_v1",
+     "version": 1,
+     "digest": "cc4822a51e2f445bfd71fcaa"
+    },
+    "residual.add": {
+     "recipe": "hetero_residual_add_eager_v1",
+     "impl": "eager",
+     "version": 1,
+     "digest": "3b156b8425a522bac82c794e"
+    },
+    "rope.apply": {
+     "recipe": "hetero_qk_norm_rope_v1",
+     "impl": "hetero_qk_norm_rope_v1",
+     "version": 1,
+     "digest": "d06f4d1c99f05371f8585bd5"
+    }
+   },
+   "d_max": 4,
+   "incomplete": false
+  },
+  "function_flags": {
+   "ISOEXEC": "1",
+   "VLLM_BATCH_INVARIANT": "1",
+   "ISOEXEC_GDN": "1",
+   "ISOEXEC_GDN_KERNEL": "cpr",
+   "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+   "ISOEXEC_PIK": "1",
+   "ISOEXEC_PIK_LEAVES": "4",
+   "ISOEXEC_OP_CLASS_INCOMPLETE": "0",
+   "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+   "CUBLASLT_WORKSPACE_SIZE": "1"
+  },
+  "isoexec": {
+   "commit": "dcada2cceac1cc5a61cffd14eeddc626689420d3",
+   "isoexec_tree": "83c4dc7a54a5e215eef3aaf859d6b67bef65ad1f",
+   "isoexec_dirty": false,
+   "root": "/raid/user_data/akj2/het-wt/trace-b200"
+  },
+  "isoexec_tree_same_as_engine": true,
+  "devices": [
+   "NVIDIA B200"
+  ],
+  "tp": 4,
+  "sp": true,
+  "producer": "head",
+  "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+  "model": {
+   "name": "Qwen3.8-27B",
+   "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+   "weights_sha256": "77bec75f7d611b675f7cbdec7f4095ce5f4d1628ced374a942c9862530178d7e",
+   "tokenizer_same_as_engine": false
+  },
+  "trainer_logprobs_sha256": "ca11119399a8c5fa5ebb76f3b5da3fc623f491f928dc3a8f8944ea1eadcf4cdd"
+ },
+ "batching": {
+  "layout": "THD: sequences packed in bundle order into one [1, T] stream per forward (prompt + generated[:-1] each), every sequence padded with zero ids to a multiple of `align`, all four cu_seqlens the padded boundaries (SkyRL's preprocess_packed_seqs); a pack closes when the next sequence would exceed `pack_tokens`",
+  "pack_tokens": 4096,
+  "align": 4,
+  "packs": 39,
+  "sequences": 320,
+  "sequences_per_pack": {
+   "min": 2,
+   "median": 8,
+   "max": 13
+  },
+  "rows_per_pack": {
+   "min": 2360,
+   "median": 3880,
+   "max": 4096
+  },
+  "forward_tokens": 147578,
+  "forward_rows_with_padding": 148088
+ },
+ "timing": {
+  "forward_tokens": 147578,
+  "passes": [
+   {
+    "forward_s_total": 211.37332715897355,
+    "forward_s_first_pack": 207.78115752199665,
+    "forward_tokens_per_s": 698.1864835245121,
+    "forward_s_per_pack": [
+     207.78115752199665,
+     0.590171048999764,
+     0.08091068599605933,
+     0.07890942401718348,
+     0.08142091997433454,
+     0.07653149601537734,
+     0.07965408597374335,
+     0.08098785602487624,
+     0.07710937003139406,
+     0.08024585398379713,
+     0.080324649985414,
+     0.07683215098222718,
+     0.0802262689685449,
+     0.0806973539874889,
+     0.0795143450377509,
+     0.07843385497108102,
+     0.08185826404951513,
+     0.08012088999385014,
+     0.0976361749926582,
+     0.09144094202201813,
+     0.08410370198544115,
+     0.09769915899960324,
+     0.08183953899424523,
+     0.07785958598833531,
+     0.07996887702029198,
+     0.08233686600578949,
+     0.08145598199917004,
+     0.10185366304358467,
+     0.09070210601203144,
+     0.08103950298391283,
+     0.08074474101886153,
+     0.07094800000777468,
+     0.07769644499057904,
+     0.08029571897350252,
+     0.08281675894977525,
+     0.06996120297117159,
+     0.0796838240348734,
+     0.06961549998959526,
+     0.06852282700128853
+    ],
+    "logprob_s_total": 17.979897986748256
+   },
+   {
+    "forward_s_total": 3.0748508009128273,
+    "forward_s_first_pack": 0.07818778103683144,
+    "forward_tokens_per_s": 47995.174255670776,
+    "forward_s_per_pack": [
+     0.07818778103683144,
+     0.08025203394936398,
+     0.08006471599219367,
+     0.0793916080147028,
+     0.08103400998516008,
+     0.07619933196110651,
+     0.0794019129825756,
+     0.08222124597523361,
+     0.07804379099979997,
+     0.08082336204824969,
+     0.08031372103141621,
+     0.07605298497946933,
+     0.08013350702822208,
+     0.07843284105183557,
+     0.07899253402138129,
+     0.07872086501447484,
+     0.08132215100340545,
+     0.07999849098268896,
+     0.07969382195733488,
+     0.08287883398588747,
+     0.08317120297579095,
+     0.08232245402177796,
+     0.08025637199170887,
+     0.07739417703123763,
+     0.07925433298805729,
+     0.08205613994505256,
+     0.08159330900525674,
+     0.0810848799883388,
+     0.0777029839809984,
+     0.08019492495805025,
+     0.08065605501178652,
+     0.07042779901530594,
+     0.07801135600311682,
+     0.08052970794960856,
+     0.08168700698297471,
+     0.07048465101979673,
+     0.07925557700218633,
+     0.0694617920089513,
+     0.06714653503149748
+    ],
+    "logprob_s_total": 0.10090952308382839
+   }
+  ],
+  "warm": {
+   "forward_s_total": 3.0748508009128273,
+   "forward_s_first_pack": 0.07818778103683144,
+   "forward_tokens_per_s": 47995.174255670776,
+   "forward_s_per_pack": [
+    0.07818778103683144,
+    0.08025203394936398,
+    0.08006471599219367,
+    0.0793916080147028,
+    0.08103400998516008,
+    0.07619933196110651,
+    0.0794019129825756,
+    0.08222124597523361,
+    0.07804379099979997,
+    0.08082336204824969,
+    0.08031372103141621,
+    0.07605298497946933,
+    0.08013350702822208,
+    0.07843284105183557,
+    0.07899253402138129,
+    0.07872086501447484,
+    0.08132215100340545,
+    0.07999849098268896,
+    0.07969382195733488,
+    0.08287883398588747,
+    0.08317120297579095,
+    0.08232245402177796,
+    0.08025637199170887,
+    0.07739417703123763,
+    0.07925433298805729,
+    0.08205613994505256,
+    0.08159330900525674,
+    0.0810848799883388,
+    0.0777029839809984,
+    0.08019492495805025,
+    0.08065605501178652,
+    0.07042779901530594,
+    0.07801135600311682,
+    0.08052970794960856,
+    0.08168700698297471,
+    0.07048465101979673,
+    0.07925557700218633,
+    0.0694617920089513,
+    0.06714653503149748
+   ],
+   "logprob_s_total": 0.10090952308382839
+  },
+  "build_s": 547.7996064439649
+ }
+}

@@ -1,0 +1,602 @@
+{
+ "format": "isoexec-hetero-trace",
+ "version": 1,
+ "created_at": "2026-12-07T21:59:29Z",
+ "host": "k-8323a1e90000",
+ "model": {
+  "name": "Qwen3.8-27B",
+  "model_type": "qwen3_5",
+  "vocab": 248320,
+  "config_sha256": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+  "weights_sha256": "77bec75f7d611b675f7cbdec7f4095ce5f4d1628ced374a942c9862530178d7e",
+  "weights_bytes": 55563006776,
+  "weights_files": {
+   "model-00001-of-00018.safetensors": {
+    "size": 3966730552,
+    "sha256": "ba0ce20aae489ad196733da5064bcdf159a1fe84f53336648196e1ebb7751b1c"
+   },
+   "model-00002-of-00018.safetensors": {
+    "size": 3043080328,
+    "sha256": "06a148c01bfbe3faa14a5f184a7ff29a706f7ae1c8b2705d2058e26d17a001fb"
+   },
+   "model-00003-of-00018.safetensors": {
+    "size": 2542796952,
+    "sha256": "2e1bf62cbcd406eaa64b60d10353e1f0ef4039d0976e56f05cabe953454f9968"
+   },
+   "model-00004-of-00018.safetensors": {
+    "size": 3988973152,
+    "sha256": "511e34063187882659753c4d93f3859f93c019fd438d8813071921c81d9a3f1a"
+   },
+   "model-00005-of-00018.safetensors": {
+    "size": 2099339864,
+    "sha256": "635cb53446dc74f219740fc59e18b774f877b803b9722e289ca62575a6efa701"
+   },
+   "model-00006-of-00018.safetensors": {
+    "size": 3979553696,
+    "sha256": "0bc5214fac607f0e6cc92eec3789d4b8559410ef9fce66621ba8158e8410dae0"
+   },
+   "model-00007-of-00018.safetensors": {
+    "size": 2108759344,
+    "sha256": "80b0c49033e9a0d5762562aa12f4acdb7f54da586f3d0110f28c48d91cf07892"
+   },
+   "model-00008-of-00018.safetensors": {
+    "size": 3979553696,
+    "sha256": "7192c5b66185d3592927daabee1cc19e6f6e0ce75988ee20e824b624765fda79"
+   },
+   "model-00009-of-00018.safetensors": {
+    "size": 2108759344,
+    "sha256": "af3c48cc37af44f3db6ae0579baf019180d48d9c527caa0a1f03ff85813a56d8"
+   },
+   "model-00010-of-00018.safetensors": {
+    "size": 3979553696,
+    "sha256": "163490a76f3bea3a40855b7efc04ce6d27afaf1a34f0bbde495b9491f76457c9"
+   },
+   "model-00011-of-00018.safetensors": {
+    "size": 2108759344,
+    "sha256": "5f3ae1b948aeee39da77aec558e8236cd65fe4d7cb7686a76bb007acc563c6d8"
+   },
+   "model-00012-of-00018.safetensors": {
+    "size": 3979553696,
+    "sha256": "a3de1c7114677a8f5ac5c4892c90e8238ea5c1e2038c80e757dfc87c3902ca55"
+   },
+   "model-00013-of-00018.safetensors": {
+    "size": 2108759344,
+    "sha256": "06ab79a41f74c9c5cb734816feb0c7fc364104b227165ee7391231e1155aa02a"
+   },
+   "model-00014-of-00018.safetensors": {
+    "size": 3979553696,
+    "sha256": "4138ed94603065ba884bbcadedb04d7718bb40117e85e6f5c6fc5b9c05b7a85b"
+   },
+   "model-00015-of-00018.safetensors": {
+    "size": 2108759344,
+    "sha256": "69224e27b9de4e7dbf6fc936c6eaae08447bda3b80a6c31a871ab451173afd22"
+   },
+   "model-00016-of-00018.safetensors": {
+    "size": 3979564040,
+    "sha256": "73cb9a1089fb6155cb648609478d6633be8a5c7d9ca5a05bc8925ce8a553cefe"
+   },
+   "model-00017-of-00018.safetensors": {
+    "size": 2108759344,
+    "sha256": "beb51f01056142ac4984bd800507b0dd0fd18de57f8e9ef6ea41d1a3598983a8"
+   },
+   "model-00018-of-00018.safetensors": {
+    "size": 3392197344,
+    "sha256": "1d3479509e21494658f9b64d317f5ea8e55c4025d28c702d6c4d0b356ce8ea06"
+   }
+  }
+ },
+ "tokenizer": {
+  "files": {
+   "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+   "tokenizer_config.json": "207c03c41a06a9c3b0cc527d8a56115159c1eac6b59a4ffae85b646e773d074e",
+   "chat_template.jinja": "af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375",
+   "vocab.json": "ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003",
+   "merges.txt": "a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d"
+  },
+  "sha256": "fff80810968029c4db62deb9480593a36f143428668d4a10ecc200545d8666fc"
+ },
+ "engine": {
+  "side": "sm90_100",
+  "twin_side": "sm100_90",
+  "fell_back": {},
+  "op_class_record": {
+   "twin_class": "hetero.sm90_100+sm100_90",
+   "recipes": {
+    "attention.core.gqa": {
+     "recipe": "hetero_attn_segtree_v2",
+     "impl": "hetero_attn_segtree_v2",
+     "version": 2,
+     "digest": "45afb8143c8d907be5c2bc85"
+    },
+    "attention.gate": {
+     "recipe": "hetero_sigmoid_gate_v1",
+     "impl": "hetero_sigmoid_gate_v1",
+     "version": 1,
+     "digest": "c17eff6abfe045593cf3e6ab"
+    },
+    "conv.short": {
+     "recipe": "hetero_conv_v1",
+     "impl": "hetero_conv_v1",
+     "version": 1,
+     "digest": "7a17770fd6d235b96354dfe7"
+    },
+    "embed.lookup": {
+     "recipe": "hetero_embed_lookup_eager_v1",
+     "impl": "eager",
+     "version": 1,
+     "digest": "94404201bc800219a91f490e"
+    },
+    "gdn": {
+     "recipe": "hetero_gdn_cpr_v1",
+     "impl": "hetero_gdn_cpr_v1",
+     "version": 1,
+     "digest": "cd7230dd85ad8fe9c24755e6"
+    },
+    "logprobs": {
+     "recipe": "hetero_online_leaf8_v1",
+     "impl": "hetero_online_leaf8_v1",
+     "version": 1,
+     "digest": "1fca7c2e071bee4ae5119001"
+    },
+    "logprobs.draw": {
+     "recipe": "hetero_gumbel_lowcol_v2",
+     "impl": "hetero_gumbel_lowcol_v2",
+     "version": 2,
+     "digest": "1d774fe9426f61366a9b3d25"
+    },
+    "mlp.act": {
+     "recipe": "hetero_silu_mul_v1",
+     "impl": "hetero_silu_mul_v1",
+     "version": 1,
+     "digest": "2af82e2aaa5cafa15e047843"
+    },
+    "mm": {
+     "recipe": "hetero_gemm_segtree_v1",
+     "impl": "hetero_gemm_segtree_v1",
+     "version": 1,
+     "digest": "b146c86d2b940aaad7f1a46f"
+    },
+    "norms.gated_out": {
+     "recipe": "hetero_rms_lanes32_v1",
+     "impl": "hetero_rms_v1",
+     "version": 1,
+     "digest": "cc4822a51e2f445bfd71fcaa"
+    },
+    "norms.qk": {
+     "recipe": "hetero_qk_norm_rope_v1",
+     "impl": "hetero_qk_norm_rope_v1",
+     "version": 1,
+     "digest": "d06f4d1c99f05371f8585bd5"
+    },
+    "norms.rms": {
+     "recipe": "hetero_rms_lanes32_v1",
+     "impl": "hetero_rms_v1",
+     "version": 1,
+     "digest": "cc4822a51e2f445bfd71fcaa"
+    },
+    "residual.add": {
+     "recipe": "hetero_residual_add_eager_v1",
+     "impl": "eager",
+     "version": 1,
+     "digest": "3b156b8425a522bac82c794e"
+    },
+    "rope.apply": {
+     "recipe": "hetero_qk_norm_rope_v1",
+     "impl": "hetero_qk_norm_rope_v1",
+     "version": 1,
+     "digest": "d06f4d1c99f05371f8585bd5"
+    }
+   },
+   "d_max": 4,
+   "incomplete": false
+  },
+  "function_flags": {
+   "ISOEXEC": "1",
+   "VLLM_BATCH_INVARIANT": "1",
+   "ISOEXEC_GDN": "1",
+   "ISOEXEC_GDN_KERNEL": "cpr",
+   "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+   "ISOEXEC_PIK": "1",
+   "ISOEXEC_PIK_LEAVES": "4",
+   "ISOEXEC_OP_CLASS_INCOMPLETE": "0",
+   "CUBLAS_WORKSPACE_CONFIG": ":16:8",
+   "CUBLASLT_WORKSPACE_SIZE": "1"
+  },
+  "isoexec": {
+   "commit": "90bfeab19641ced2de32e8dbc35b267946fcc2b5",
+   "isoexec_tree": "83c4dc7a54a5e215eef3aaf859d6b67bef65ad1f",
+   "isoexec_dirty": false,
+   "root": "/mnt/local_storage/work/hetero-trace-pr"
+  },
+  "vllm_version": "0.33.0",
+  "versions": {
+   "torch": "2.14.0+cu130",
+   "vllm": "0.33.0",
+   "megatron-core": "0.21.0+ed9c2c8c1",
+   "megatron-bridge": "0.8.0+7171584b",
+   "transformer-engine": "2.19.0",
+   "transformers": "5.22.0",
+   "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+   "numpy": "2.3.5",
+   "triton": "3.8.0",
+   "nvidia-nccl-cu13": "2.30.7"
+  },
+  "parallelism": {
+   "tensor_parallel_size": 4,
+   "pipeline_parallel_size": 1,
+   "data_parallel_size": 1,
+   "enable_expert_parallel": false,
+   "prefill_context_parallel_size": 1,
+   "decode_context_parallel_size": 1,
+   "distributed_executor_backend": "mp",
+   "world_size": 4
+  },
+  "resolved": {
+   "parallel": {
+    "tensor_parallel_size": 4,
+    "pipeline_parallel_size": 1,
+    "data_parallel_size": 1,
+    "enable_expert_parallel": false,
+    "prefill_context_parallel_size": 1,
+    "decode_context_parallel_size": 1,
+    "distributed_executor_backend": "mp",
+    "world_size": 4
+   },
+   "use_v2_model_runner": true,
+   "compilation": {
+    "mode": "0",
+    "cudagraph_mode": "FULL_AND_PIECEWISE",
+    "cudagraph_capture_sizes": [
+     1,
+     2,
+     4,
+     8,
+     16,
+     24,
+     32,
+     40,
+     48,
+     56,
+     64,
+     72,
+     80,
+     88,
+     96,
+     104,
+     112,
+     120,
+     128,
+     136,
+     144,
+     152,
+     160,
+     168,
+     176,
+     184,
+     192,
+     200,
+     208,
+     216,
+     224,
+     232,
+     240,
+     248,
+     256
+    ]
+   },
+   "model": {
+    "architectures": [
+     "VllmModel"
+    ],
+    "max_model_len": 1206,
+    "logprobs_mode": "raw_logprobs",
+    "dtype": "torch.bfloat16"
+   },
+   "cache": {
+    "enable_prefix_caching": false
+   },
+   "scheduler": {
+    "enable_chunked_prefill": false,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 128
+   },
+   "attention_backend": "AttentionBackendEnum.CUSTOM"
+  },
+  "devices": [
+   "NVIDIA H100 80GB HBM3"
+  ],
+  "workers": [
+   {
+    "host": "k-8323a1e90000",
+    "pid": 3625759,
+    "device": "NVIDIA H100 80GB HBM3",
+    "capability": [
+     9,
+     0
+    ],
+    "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+    "isoexec_module_count": 335,
+    "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+    "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+   },
+   {
+    "host": "k-8323a1e90000",
+    "pid": 3625760,
+    "device": "NVIDIA H100 80GB HBM3",
+    "capability": [
+     9,
+     0
+    ],
+    "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+    "isoexec_module_count": 335,
+    "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+    "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+   },
+   {
+    "host": "k-8323a1e90000",
+    "pid": 3625762,
+    "device": "NVIDIA H100 80GB HBM3",
+    "capability": [
+     9,
+     0
+    ],
+    "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+    "isoexec_module_count": 335,
+    "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+    "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+   },
+   {
+    "host": "k-8323a1e90000",
+    "pid": 3625763,
+    "device": "NVIDIA H100 80GB HBM3",
+    "capability": [
+     9,
+     0
+    ],
+    "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+    "isoexec_module_count": 335,
+    "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+    "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+   }
+  ],
+  "logprob_path": [
+   {
+    "logprobs": {
+     "full_calls": 0,
+     "full_rows": 0,
+     "sampled_calls": 0,
+     "tokens": 0,
+     "declined": 0
+    },
+    "v2_gather": {
+     "calls": 0,
+     "full_rows": 0,
+     "rowinv_owned": 0,
+     "incumbent": 0,
+     "partial": 0,
+     "reported": 0
+    },
+    "shard_head": {
+     "served": 1611,
+     "declined": 0,
+     "reported": 992
+    },
+    "fused_sampler": {
+     "served": 0,
+     "fallback": 0,
+     "reported": 0
+    }
+   },
+   {
+    "logprobs": {
+     "full_calls": 0,
+     "full_rows": 0,
+     "sampled_calls": 0,
+     "tokens": 0,
+     "declined": 0
+    },
+    "v2_gather": {
+     "calls": 0,
+     "full_rows": 0,
+     "rowinv_owned": 0,
+     "incumbent": 0,
+     "partial": 0,
+     "reported": 0
+    },
+    "shard_head": {
+     "served": 1611,
+     "declined": 0,
+     "reported": 992
+    },
+    "fused_sampler": {
+     "served": 0,
+     "fallback": 0,
+     "reported": 0
+    }
+   },
+   {
+    "logprobs": {
+     "full_calls": 0,
+     "full_rows": 0,
+     "sampled_calls": 0,
+     "tokens": 0,
+     "declined": 0
+    },
+    "v2_gather": {
+     "calls": 0,
+     "full_rows": 0,
+     "rowinv_owned": 0,
+     "incumbent": 0,
+     "partial": 0,
+     "reported": 0
+    },
+    "shard_head": {
+     "served": 1611,
+     "declined": 0,
+     "reported": 992
+    },
+    "fused_sampler": {
+     "served": 0,
+     "fallback": 0,
+     "reported": 0
+    }
+   },
+   {
+    "logprobs": {
+     "full_calls": 0,
+     "full_rows": 0,
+     "sampled_calls": 0,
+     "tokens": 0,
+     "declined": 0
+    },
+    "v2_gather": {
+     "calls": 0,
+     "full_rows": 0,
+     "rowinv_owned": 0,
+     "incumbent": 0,
+     "partial": 0,
+     "reported": 0
+    },
+    "shard_head": {
+     "served": 1611,
+     "declined": 0,
+     "reported": 992
+    },
+    "fused_sampler": {
+     "served": 0,
+     "fallback": 0,
+     "reported": 0
+    }
+   }
+  ],
+  "shard_head_last_decline": [
+   "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)",
+   "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)",
+   "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)",
+   "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+  ],
+  "env": {
+   "ISOEXEC": "1",
+   "ISOEXEC_GDN": "1",
+   "ISOEXEC_GDN_ANALYTIC_CONV_BWD": "1",
+   "ISOEXEC_GDN_CHUNKED_PREFILL": "1",
+   "ISOEXEC_GDN_CPR_MIN_PAGES": "1",
+   "ISOEXEC_GDN_CPR_SLEEP": "1",
+   "ISOEXEC_GDN_FLA_BACKWARD": "1",
+   "ISOEXEC_GDN_KERNEL": "cpr",
+   "ISOEXEC_GDN_NATIVE_KERNELS": "1",
+   "ISOEXEC_HETERO_BUILD_DIR": "/mnt/local_storage/work/hetero-trace-run/cache/hetero",
+   "ISOEXEC_MM_FWD_ONLY": "1",
+   "ISOEXEC_MM_FWD_ONLY_BMM": "1",
+   "ISOEXEC_MODEL_PATH": "/mnt/local_storage/models/Qwen3.8-27B",
+   "ISOEXEC_MOE_COMBINE_SORT": "1",
+   "ISOEXEC_MOE_PIK_OWNER_COMBINE": "1",
+   "ISOEXEC_MOE_ROUTER_O2": "1",
+   "ISOEXEC_MOE_SHARED_OWNER_FUSION": "1",
+   "ISOEXEC_NATIVE_NORM_MEMO": "1",
+   "ISOEXEC_OP_CLASS": "sm90_100",
+   "ISOEXEC_OP_CLASS_INCOMPLETE": "0",
+   "ISOEXEC_PIK": "1",
+   "ISOEXEC_PIK_FASTLAUNCH": "1",
+   "ISOEXEC_PIK_LEAVES": "4",
+   "VLLM_ALLOW_INSECURE_SERIALIZATION": "1",
+   "VLLM_ALLREDUCE_USE_SYMM_MEM": "0",
+   "VLLM_BATCH_INVARIANT": "1",
+   "VLLM_CACHE_ROOT": "/mnt/local_storage/work/hetero-trace-run/cache/vllm",
+   "VLLM_CUSTOM_ALLREDUCE_ALGO": "1stage",
+   "VLLM_ISOEXEC_REGISTERED": "1",
+   "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME": "vllm_mm_syq4s7gZQJuCfU1pt22VSg",
+   "VLLM_OMP_NUM_THREADS_SET_BY_VLLM": "1",
+   "VLLM_PLUGINS": "isoexec",
+   "VLLM_USE_AOT_COMPILE": "0",
+   "VLLM_USE_BREAKABLE_CUDAGRAPH": "1",
+   "VLLM_USE_V2_MODEL_RUNNER": "1",
+   "VLLM_WORKER_MULTIPROC_METHOD": "spawn"
+  }
+ },
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "top_k": 0,
+  "logprobs": 0,
+  "logprobs_mode": "raw_logprobs",
+  "score_temperature": 1.0,
+  "seed": "seed_base + sequence index",
+  "seed_base": 0,
+  "max_tokens": 1024,
+  "ignore_eos": false,
+  "stop_token_ids": [
+   248044,
+   248046
+  ],
+  "max_num_seqs": 128
+ },
+ "counts": {
+  "sequences": 320,
+  "prompt_tokens": 41890,
+  "generated_tokens": 106008,
+  "max_prompt_tokens": 182,
+  "max_generated_tokens": 1024,
+  "prompts": 64,
+  "samples_per_prompt": 5
+ },
+ "prompts_file": {
+  "name": "prompts-gsm8k-64-q38.jsonl",
+  "sha256": "2fcab703e878c2e1280d1a23fb080c38bdf2c4fe71b68a68a4841af98947c091"
+ },
+ "finish_reasons": [
+  "stop",
+  "length"
+ ],
+ "files": {
+  "prompt_ids.npy": {
+   "sha256": "4f0a55e60269c5f62e246dd17395e50da8b349ae3277443000563a8387cf2c7e",
+   "dtype": "<i4",
+   "shape": [
+    41890
+   ]
+  },
+  "prompt_offsets.npy": {
+   "sha256": "5cc4ef1f70967390f5e2a2c40c6937aba5cec6ad8389ccc31ad3448c4976872f",
+   "dtype": "<i8",
+   "shape": [
+    321
+   ]
+  },
+  "generated_ids.npy": {
+   "sha256": "f0b13099cda8bcb6fc0faa897aae454108c74c6f55b35e342c335c96c45bfdb1",
+   "dtype": "<i4",
+   "shape": [
+    106008
+   ]
+  },
+  "generated_offsets.npy": {
+   "sha256": "471e08449acc745a3266a5d6704d599aa7705a16cda25f5717ac34827a186554",
+   "dtype": "<i8",
+   "shape": [
+    321
+   ]
+  },
+  "logprobs.npy": {
+   "sha256": "ca11119399a8c5fa5ebb76f3b5da3fc623f491f928dc3a8f8944ea1eadcf4cdd",
+   "dtype": "<f4",
+   "shape": [
+    106008
+   ]
+  },
+  "finish_reason.npy": {
+   "sha256": "d3d3e1f00e7263ae8905b8eea994288f93255d3ee7ef94b8f20ea5246e6602b1",
+   "dtype": "|u1",
+   "shape": [
+    320
+   ]
+  },
+  "prompt_index.npy": {
+   "sha256": "fccf403a0d4694f9a91e4b316e4670f1a0ead776a59a5e29a172e76c0323b0ed",
+   "dtype": "<i4",
+   "shape": [
+    320
+   ]
+  }
+ }
+}

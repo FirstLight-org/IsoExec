@@ -1,0 +1,344 @@
+{
+ "kind": "engine",
+ "mode": "enabled",
+ "host": "k-8323a1e90000",
+ "python": "3.12.13",
+ "versions": {
+  "torch": "2.14.0+cu130",
+  "vllm": "0.33.0",
+  "megatron-core": "0.21.0+ed9c2c8c1",
+  "megatron-bridge": "0.8.0+7171584b",
+  "transformer-engine": "2.19.0",
+  "transformers": "5.22.0",
+  "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+  "numpy": "2.3.5",
+  "triton": "3.8.0",
+  "nvidia-nccl-cu13": "2.30.7"
+ },
+ "model": "Qwen3.8-27B",
+ "devices": [
+  "NVIDIA H100 80GB HBM3"
+ ],
+ "tp": 4,
+ "max_num_seqs": 128,
+ "prompts": 64,
+ "samples_per_prompt": 5,
+ "max_tokens": 1024,
+ "temperature": 1.0,
+ "ignore_eos": false,
+ "seed": 0,
+ "prompt_tokens": 41890,
+ "requests": 320,
+ "generated_tokens": 106008,
+ "generate_wall_s": 29.803093913942575,
+ "tokens_per_s": 3556.9461447895856,
+ "finish_reasons": {
+  "stop": 306,
+  "length": 14
+ },
+ "generated_tokens_per_request": {
+  "min": 109,
+  "median": 270.0,
+  "max": 1024
+ },
+ "first_token_s": {
+  "median": 5.09138566814363,
+  "max": 18.735612332820892
+ },
+ "decode_step": {
+  "outputs": 102251,
+  "median_s": 0.01623918116092682,
+  "mean_s": 0.025425733971474948,
+  "p10_s": 0.010654665529727936,
+  "p90_s": 0.0846718791872263
+ },
+ "engine_init_s": 113.44167180545628,
+ "warmup": {
+  "max_tokens": 8,
+  "wall_s": 161.9254374653101
+ },
+ "engine_kwargs": {
+  "attention_backend": "CUSTOM",
+  "compilation_config": {
+   "mode": 0,
+   "cudagraph_mode": "FULL_AND_PIECEWISE",
+   "cudagraph_num_of_warmups": 1
+  },
+  "disable_cascade_attn": true,
+  "distributed_executor_backend": "mp",
+  "dtype": "bfloat16",
+  "enable_chunked_prefill": false,
+  "enable_prefix_caching": false,
+  "enforce_eager": false,
+  "generation_config": "vllm",
+  "gpu_memory_utilization": 0.9,
+  "hf_overrides": {
+   "architectures": [
+    "VllmModel"
+   ]
+  },
+  "language_model_only": true,
+  "load_format": "auto",
+  "logprobs_mode": "raw_logprobs",
+  "mamba_ssm_cache_dtype": "float32",
+  "max_model_len": 1206,
+  "max_num_seqs": 128,
+  "model": "/mnt/local_storage/models/Qwen3.8-27B",
+  "seed": 0,
+  "tensor_parallel_size": 4,
+  "tokenizer": "/mnt/local_storage/models/Qwen3.8-27B"
+ },
+ "resolved": {
+  "parallel": {
+   "tensor_parallel_size": 4,
+   "pipeline_parallel_size": 1,
+   "data_parallel_size": 1,
+   "enable_expert_parallel": false,
+   "prefill_context_parallel_size": 1,
+   "decode_context_parallel_size": 1,
+   "distributed_executor_backend": "mp",
+   "world_size": 4
+  },
+  "use_v2_model_runner": true,
+  "compilation": {
+   "mode": "0",
+   "cudagraph_mode": "FULL_AND_PIECEWISE",
+   "cudagraph_capture_sizes": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    24,
+    32,
+    40,
+    48,
+    56,
+    64,
+    72,
+    80,
+    88,
+    96,
+    104,
+    112,
+    120,
+    128,
+    136,
+    144,
+    152,
+    160,
+    168,
+    176,
+    184,
+    192,
+    200,
+    208,
+    216,
+    224,
+    232,
+    240,
+    248,
+    256
+   ]
+  },
+  "model": {
+   "architectures": [
+    "VllmModel"
+   ],
+   "max_model_len": 1206,
+   "logprobs_mode": "raw_logprobs",
+   "dtype": "torch.bfloat16"
+  },
+  "cache": {
+   "enable_prefix_caching": false
+  },
+  "scheduler": {
+   "enable_chunked_prefill": false,
+   "max_num_batched_tokens": 2048,
+   "max_num_seqs": 128
+  },
+  "attention_backend": "AttentionBackendEnum.CUSTOM"
+ },
+ "workers": [
+  {
+   "host": "k-8323a1e90000",
+   "pid": 3625759,
+   "device": "NVIDIA H100 80GB HBM3",
+   "capability": [
+    9,
+    0
+   ],
+   "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+   "isoexec_module_count": 335,
+   "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+   "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+  },
+  {
+   "host": "k-8323a1e90000",
+   "pid": 3625760,
+   "device": "NVIDIA H100 80GB HBM3",
+   "capability": [
+    9,
+    0
+   ],
+   "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+   "isoexec_module_count": 335,
+   "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+   "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+  },
+  {
+   "host": "k-8323a1e90000",
+   "pid": 3625762,
+   "device": "NVIDIA H100 80GB HBM3",
+   "capability": [
+    9,
+    0
+   ],
+   "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+   "isoexec_module_count": 335,
+   "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+   "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+  },
+  {
+   "host": "k-8323a1e90000",
+   "pid": 3625763,
+   "device": "NVIDIA H100 80GB HBM3",
+   "capability": [
+    9,
+    0
+   ],
+   "model_type": "isoexec.runtimes.vllm.factory.VllmModel",
+   "isoexec_module_count": 335,
+   "isoexec_file": "/mnt/local_storage/work/hetero-trace-pr/isoexec/__init__.py",
+   "shard_head_last_decline": "logits processing (temperature other than 0 or 1, min_p, top-k/top-p, penalties, logit bias, allowed tokens, bad words, min_tokens, thinking budget, a custom processor)"
+  }
+ ],
+ "isoexec_modules_in_workers": [
+  335,
+  335,
+  335,
+  335
+ ],
+ "logprob_path": [
+  {
+   "logprobs": {
+    "full_calls": 0,
+    "full_rows": 0,
+    "sampled_calls": 0,
+    "tokens": 0,
+    "declined": 0
+   },
+   "v2_gather": {
+    "calls": 0,
+    "full_rows": 0,
+    "rowinv_owned": 0,
+    "incumbent": 0,
+    "partial": 0,
+    "reported": 0
+   },
+   "shard_head": {
+    "served": 1611,
+    "declined": 0,
+    "reported": 992
+   },
+   "fused_sampler": {
+    "served": 0,
+    "fallback": 0,
+    "reported": 0
+   }
+  },
+  {
+   "logprobs": {
+    "full_calls": 0,
+    "full_rows": 0,
+    "sampled_calls": 0,
+    "tokens": 0,
+    "declined": 0
+   },
+   "v2_gather": {
+    "calls": 0,
+    "full_rows": 0,
+    "rowinv_owned": 0,
+    "incumbent": 0,
+    "partial": 0,
+    "reported": 0
+   },
+   "shard_head": {
+    "served": 1611,
+    "declined": 0,
+    "reported": 992
+   },
+   "fused_sampler": {
+    "served": 0,
+    "fallback": 0,
+    "reported": 0
+   }
+  },
+  {
+   "logprobs": {
+    "full_calls": 0,
+    "full_rows": 0,
+    "sampled_calls": 0,
+    "tokens": 0,
+    "declined": 0
+   },
+   "v2_gather": {
+    "calls": 0,
+    "full_rows": 0,
+    "rowinv_owned": 0,
+    "incumbent": 0,
+    "partial": 0,
+    "reported": 0
+   },
+   "shard_head": {
+    "served": 1611,
+    "declined": 0,
+    "reported": 992
+   },
+   "fused_sampler": {
+    "served": 0,
+    "fallback": 0,
+    "reported": 0
+   }
+  },
+  {
+   "logprobs": {
+    "full_calls": 0,
+    "full_rows": 0,
+    "sampled_calls": 0,
+    "tokens": 0,
+    "declined": 0
+   },
+   "v2_gather": {
+    "calls": 0,
+    "full_rows": 0,
+    "rowinv_owned": 0,
+    "incumbent": 0,
+    "partial": 0,
+    "reported": 0
+   },
+   "shard_head": {
+    "served": 1611,
+    "declined": 0,
+    "reported": 992
+   },
+   "fused_sampler": {
+    "served": 0,
+    "fallback": 0,
+    "reported": 0
+   }
+  }
+ ],
+ "bundle": {
+  "manifest_sha256": "0648369209b565c4cacf3ec423b459f3d391cae5826dbc1d663ec5a2d524808d",
+  "counts": {
+   "sequences": 320,
+   "prompt_tokens": 41890,
+   "generated_tokens": 106008,
+   "max_prompt_tokens": 182,
+   "max_generated_tokens": 1024,
+   "prompts": 64,
+   "samples_per_prompt": 5
+  }
+ }
+}
