@@ -65,7 +65,7 @@ def _worker(rank, world, port, q, rounds):
         st = owner.state(group, dev)
         cfg = owner.flat_state(st, group, dev)
         assert cfg is not None, "flat kernel refused"
-        b = cfg.bufs
+        b = owner.flat_buffers(cfg, group, dev)  # allocated on first use
         m = D_MAX // world
         fails = []
 

@@ -13,7 +13,7 @@ the root), checked at the RL row-parallel sites of Qwen3.5-35B-A3B and Qwen3.8-2
 
       PYTHONPATH=<base checkout> python test_pik_rp_prefill_bitwise_gpu.py <digests.json>
 
-  and pointed to by ``ISOEXEC_RP_BASE_DIGESTS`` (skipped when unset or absent).
+  and pointed to by ``ISOEXEC_RP_BASE_DIGESTS`` (skipped when it is unset or the file is absent).
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ SITES = {"35b.o": (2048, 4096), "35b.shared_fc2": (2048, 512), "27b.o": (5120, 6
 MS = (1, 7, 128, 512, 1700, 2048, 8192, 10240, 20480)
 TPS = (2, 4, 8)
 D_MAX = 8
-DEFAULT_DIGESTS = "/mnt/local_storage/section51_h100_scratch/opt-rp-prefill/base_digests.json"
+ENV_DIGESTS = "ISOEXEC_RP_BASE_DIGESTS"
 
 
 def _sm90() -> bool:
@@ -162,7 +162,9 @@ def test_rows_are_batch_invariant(site):
 
 
 def test_equals_base_digests():
-    path = os.environ.get("ISOEXEC_RP_BASE_DIGESTS", DEFAULT_DIGESTS)
+    path = os.environ.get(ENV_DIGESTS)
+    if not path:
+        pytest.skip(f"{ENV_DIGESTS} is not set: no base digests to compare against")
     if not os.path.isfile(path):
         pytest.skip(f"no base digests at {path}")
     want = {k: v for k, v in json.load(open(path)).items() if not k.startswith("_")}
@@ -176,7 +178,9 @@ def test_equals_base_digests():
 if __name__ == "__main__":
     import isoexec
 
-    dest = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_DIGESTS
+    if len(sys.argv) != 2:
+        sys.exit(f"usage: python {os.path.basename(__file__)} <digests.json>")
+    dest = sys.argv[1]
     d = compute_digests()
     d["_meta"] = {"isoexec": isoexec.__file__, "seed": SEED, "ms": MS, "tps": TPS, "sites": SITES}
     with open(dest, "w") as f:

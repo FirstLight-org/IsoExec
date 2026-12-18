@@ -1,7 +1,7 @@
 """Memoized reduce-scatter plans (allreduce.tree_reduce_scatter, ISOEXEC_PIK_PLAN_MEMO) on GPUs
 (torchrun --nproc_per_node W, trainer transport):
 
-  * bits: every memoized call equals the undecided path (_tree_reduce_scatter_first, which is today's code) on
+  * bits: every memoized call equals the undecided path (_tree_reduce_scatter_first, every decision made again) on
     every rank, P2P and NCCL (above the byte cap) classes, bf16 / fp32 partials, bf16 / fp32 roots;
   * the plan is reused (rs_hits) and re-made after an epoch bump (lane.PLAN_EPOCH);
   * pool growth (a larger shape on the same group) re-binds a plan's pool, same bits;

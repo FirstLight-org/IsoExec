@@ -49,6 +49,17 @@ RENORM_SCHEDULE = schedule_policy.selected()
 GROUPED = "sigmoid_noaux_bias_select_grouped"
 SQRTSOFTPLUS = "sqrtsoftplus_bias_select"
 _MODE = {GROUPED: 0, SQRTSOFTPLUS: 1}
+#: Weight rule (``select.cuh`` ``renorm``, mode bit 4): ``eps`` = ``(s / (sum + 1e-20)) * scale``; ``native`` =
+#: V4.1's ``s * div_full(scale, sum > 0 ? sum : 1)`` (Triton ``div.full.f32``; sqrt-softplus only).
+RENORM = {"eps": 0, "native": 16}
+
+
+def _mode(routing, renorm):
+    if renorm not in RENORM:
+        raise ValueError(f"renorm must be one of {sorted(RENORM)}, got {renorm!r}")
+    if renorm == "native" and routing != SQRTSOFTPLUS:
+        raise ValueError(f"the native weight rule is {SQRTSOFTPLUS}'s (DeepSeek-V4.1)")
+    return _MODE[routing] | RENORM[renorm]
 
 
 def _check(t, *, dtype, ndim, name, device=None):
@@ -87,7 +98,7 @@ def _args(routing, E, top_k, n_group, topk_group, expert_bias, num_shared, mask,
 def route_select_only(logits: torch.Tensor, *, routing: str, top_k: int, n_group: int = 1,
                       topk_group: int = 1, expert_bias: torch.Tensor | None = None,
                       routed_scale: float = 1.0, num_shared: int = 0,
-                      mask: torch.Tensor | None = None):
+                      mask: torch.Tensor | None = None, renorm: str = "eps"):
     """``(indices int32 [T, k+S], weights fp32 [T, k+S])`` from fp32 ``logits [T, E]``."""
     _check(logits, dtype=torch.float32, ndim=2, name="logits")
     if logits.stride(1) != 1:
@@ -98,7 +109,7 @@ def route_select_only(logits: torch.Tensor, *, routing: str, top_k: int, n_group
     ks = top_k + num_shared
     idx = torch.empty((T, ks), dtype=torch.int32, device=logits.device)
     w = torch.empty((T, ks), dtype=torch.float32, device=logits.device)
-    extension().select(logits, bias, mask, _MODE[routing], top_k, num_shared, n_group,
+    extension().select(logits, bias, mask, _mode(routing, renorm), top_k, num_shared, n_group,
                        topk_group, float(routed_scale), idx, w)
     return idx, w
 
@@ -126,7 +137,7 @@ def mega_gate_segments() -> int:
 def route_select_tree(parts: torch.Tensor, *, routing: str, top_k: int, n_group: int = 1,
                       topk_group: int = 1, expert_bias: torch.Tensor | None = None,
                       routed_scale: float = 1.0, num_shared: int = 0,
-                      mask: torch.Tensor | None = None):
+                      mask: torch.Tensor | None = None, renorm: str = "eps"):
     """``route_select_only`` on logits given as their FP32 segment roots ``parts [S, T, E]`` (S =
     ``declared_segments(H)`` = 1): each logit is the logits program's segment tree of its roots (folded in the
     selection launch), then the same selection."""
@@ -138,7 +149,7 @@ def route_select_tree(parts: torch.Tensor, *, routing: str, top_k: int, n_group:
     ks = top_k + num_shared
     idx = torch.empty((T, ks), dtype=torch.int32, device=parts.device)
     w = torch.empty((T, ks), dtype=torch.float32, device=parts.device)
-    extension().select_tree(parts, bias, mask, _MODE[routing], top_k, num_shared, n_group,
+    extension().select_tree(parts, bias, mask, _mode(routing, renorm), top_k, num_shared, n_group,
                             topk_group, float(routed_scale), idx, w)
     return idx, w
 
@@ -196,7 +207,7 @@ def route(x: torch.Tensor, router_w: torch.Tensor, *, return_logits=False, **kw)
 def route_fused(x: torch.Tensor, router_w: torch.Tensor, *, routing: str, top_k: int,
                 n_group: int = 1, topk_group: int = 1, expert_bias: torch.Tensor | None = None,
                 routed_scale: float = 1.0, num_shared: int = 0, mask: torch.Tensor | None = None,
-                return_logits: bool = False):
+                return_logits: bool = False, renorm: str = "eps"):
     """The router GEMM and the selection in one kernel.
 
     ``x [T, H]`` and ``router_w [E, H]`` are BF16. The native host selects the
@@ -220,7 +231,7 @@ def route_fused(x: torch.Tensor, router_w: torch.Tensor, *, routing: str, top_k:
     idx = torch.empty((T, ks), dtype=torch.int32, device=x.device)
     w = torch.empty((T, ks), dtype=torch.float32, device=x.device)
     logits = torch.empty((T, E), dtype=torch.float32, device=x.device) if return_logits else None
-    extension().fused(x, router_w, bias, mask, _MODE[routing], top_k, num_shared, n_group,
+    extension().fused(x, router_w, bias, mask, _mode(routing, renorm), top_k, num_shared, n_group,
                       topk_group, float(routed_scale), idx, w, logits, declared_segments(H))
     return (idx, w, logits) if return_logits else (idx, w)
 
@@ -239,7 +250,7 @@ def mega_serves(num_experts: int, hidden: int) -> bool:
 def route_mega(x: torch.Tensor, router_w: torch.Tensor, *, routing: str, top_k: int, n_group: int = 1,
                topk_group: int = 1, expert_bias: torch.Tensor | None = None, routed_scale: float = 1.0,
                num_shared: int = 0, mask: torch.Tensor | None = None, num_split_k: int = 0,
-               num_mma_ctas: int = 0):
+               num_mma_ctas: int = 0, renorm: str = "eps"):
     """``route(x, router_w, ...)`` in ONE launch (inference, forward only): the vendored DeepGEMM MegaGate with the
     logits program's segment(s) in TMEM accumulators (each one ascending chain from zero; one segment under the
     schedule policy), folded by the segment tree, and this package's selection (``select.cuh``) as its gate, so ids
@@ -265,6 +276,7 @@ def route_mega(x: torch.Tensor, router_w: torch.Tensor, *, routing: str, top_k: 
                          "num_mma_ctas 0, 1 or 2")
     replayable = mask is None     # a caller's token mask is not replayable from shapes alone (prebuilt row sweep)
     bias, mask = _args(routing, E, top_k, n_group, topk_group, expert_bias, num_shared, mask, T, x.device)
+    mode = _mode(routing, renorm)
     ks = top_k + num_shared
     idx = torch.empty((T, ks), dtype=torch.int32, device=x.device)
     w = torch.empty((T, ks), dtype=torch.float32, device=x.device)
@@ -275,9 +287,10 @@ def route_mega(x: torch.Tensor, router_w: torch.Tensor, *, routing: str, top_k: 
             jit_warm.note("gate", e=int(E), h=int(H), routing=routing, top_k=int(top_k), n_group=int(n_group),
                           topk_group=int(topk_group), routed_scale=float(routed_scale), num_shared=int(num_shared),
                           num_split_k=int(num_split_k), num_mma_ctas=int(num_mma_ctas),
-                          bias=None if expert_bias is None else str(expert_bias.dtype).split(".")[-1])
+                          bias=None if expert_bias is None else str(expert_bias.dtype).split(".")[-1],
+                          **({} if renorm == "eps" else {"renorm": renorm}))
         dgo._launch(lambda g: g.bf16_mega_gate_isoexec(
-            x, router_w, bias, mask, idx, w, _MODE[routing], int(top_k), int(num_shared), int(n_group),
+            x, router_w, bias, mask, idx, w, mode, int(top_k), int(num_shared), int(n_group),
             int(topk_group), float(routed_scale), int(num_split_k), int(num_mma_ctas)))
     return idx, w
 
@@ -309,7 +322,7 @@ def route_backward(dp: torch.Tensor, x: torch.Tensor, router_w: torch.Tensor, lo
                    *, routing: str, top_k: int, n_group: int = 1, topk_group: int = 1,
                    expert_bias: torch.Tensor | None = None, routed_scale: float = 1.0,
                    num_shared: int = 0, mask: torch.Tensor | None = None,
-                   seg_t: int | None = None):
+                   seg_t: int | None = None, renorm: str = "eps"):
     """The router backward from ``dp [T, k]`` (fp32, the gradient of the emitted routed weights in
     slot order = ascending expert id; shared-as-routed slots carry no gradient and are not passed).
 
@@ -332,13 +345,13 @@ def route_backward(dp: torch.Tensor, x: torch.Tensor, router_w: torch.Tensor, lo
         route_select_only(logits[:1], routing=routing, top_k=top_k, n_group=n_group,
                           topk_group=topk_group, expert_bias=expert_bias,
                           routed_scale=routed_scale, num_shared=num_shared,
-                          mask=None if mask is None else mask[:1])
+                          mask=None if mask is None else mask[:1], renorm=renorm)
     bias, mask = _args(routing, E, top_k, n_group, topk_group, expert_bias, num_shared, mask, T,
                        logits.device)
     ext = extension()
     dl = torch.empty((T, top_k), dtype=torch.float32, device=logits.device)
     idx = torch.empty((T, top_k + num_shared), dtype=torch.int32, device=logits.device)
-    ext.bwd_select(logits.contiguous(), bias, mask, _MODE[routing], top_k, num_shared, n_group,
+    ext.bwd_select(logits.contiguous(), bias, mask, _mode(routing, renorm), top_k, num_shared, n_group,
                    topk_group, float(routed_scale), dp.contiguous(), dl, idx)
     x = x.contiguous()
     w = router_w.contiguous()

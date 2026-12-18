@@ -29,8 +29,8 @@
 //     (reading recv) and its T[q] of this call is no longer needed: the next call's pushes into recv and folds into
 //     T are safe on every rank.
 //     Reduce-scatter (no gather): finishing call e says nothing about an owner having finished ITS folds of call e,
-//     so a fast rank's call e + 1 pushes could land in recv while a slow owner still reads call e there (the bug
-//     before recv_half). recv is therefore two halves, call e on half e & 1. A push of call e + 2 into owner o's half
+//     so a fast rank's call e + 1 pushes could land in recv while a slow owner still reads call e there.
+//     recv is therefore two halves, call e on half e & 1. A push of call e + 2 into owner o's half
 //     is preceded by this rank finishing call e + 1, which needed o's call e + 1 pushes (every rank owns rows, every
 //     peer pushes to every owner), which o issues from its K2(e + 1), which starts after o's K2(e) completed, i.e.
 //     after o's last read of half e & 1: the WAR is ordered through flags and stream order, no extra handshake.
@@ -71,9 +71,9 @@ __device__ __forceinline__ void chunk_tile_done(unsigned* cnt_of_chunk) {
 }
 // K1: count the tile at (row0, col0) of the PM x PN problem into its row chunk -- only if it is a tile of the problem.
 // The persistent scheduler rounds the tile grid up to a multiple of swizzle x cluster in both modes and runs the
-// padded tiles' mainloop and epilogue too (stores predicated off): counting those let K2's wait (ceil(rows / BM) x
-// tiles_n per chunk) complete on padded counts before a real tile's stores, and padded M tiles past the last chunk
-// counted into counters no call resets (the W = 2 / M 2056 first-call bug). One thread, after the tile's barrier.
+// padded tiles' mainloop and epilogue too (stores predicated off): counting those would let K2's wait (ceil(rows /
+// BM) x tiles_n per chunk) complete on padded counts before a real tile's stores, and padded M tiles past the last
+// chunk would count into counters no call resets. One thread, after the tile's barrier.
 __device__ __forceinline__ void chunk_count_tile(unsigned* cnt, int row0, int col0, int PM, int PN, int chunk_rows) {
   if (row0 < PM && col0 < PN) chunk_tile_done(cnt + row0 / chunk_rows);
 }

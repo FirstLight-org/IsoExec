@@ -58,6 +58,10 @@ def _get_sym_pool(registry, key, n, device, group, dtype, pool_type):
         registry[key] = pool
         if previous is not None and previous._captured:
             _CAPTURED_POOLS.append(previous)
+        if previous is not None:
+            # memoized plans of shapes that are not called again would keep the replaced pool (and the peers'
+            # views of it) alive: unbind them now; a plan re-binds to the registry's pool on its next call
+            _unbind_plans(previous)
     if not pool._captured and _capturing():
         pool._captured = True
     return pool
@@ -1078,12 +1082,43 @@ def _tree_all_reduce_nccl(partial: torch.Tensor, group, out: torch.Tensor | None
 ENV_PLAN_MEMO = "ISOEXEC_PIK_PLAN_MEMO"
 _PLAN_MEMO = os.environ.get(ENV_PLAN_MEMO, "1").strip() not in ("0", "false", "no", "off")
 _RS_PLANS: dict = {}
-PLAN_COUNTS = {"rs_built": 0, "rs_hits": 0, "rs_pool_rebinds": 0}
+#: Bound of the memo: a trainer with variable sequence lengths makes one plan per distinct shape. Oldest first out;
+#: an evicted shape decides again on its next call exactly as a first call does (the group-agreed inputs are cached
+#: per group, so no rank can decide differently). Every rank makes the same sequence of calls, so every rank
+#: evicts the same plans.
+_RS_PLAN_CAP = 256
+PLAN_COUNTS = {"rs_built": 0, "rs_hits": 0, "rs_pool_rebinds": 0, "rs_evicted": 0, "rs_unbound": 0}
+
+
+def _remember_plan(key, plan) -> None:
+    _RS_PLANS.pop(key, None)
+    _RS_PLANS[key] = plan
+    PLAN_COUNTS["rs_built"] += 1
+    while len(_RS_PLANS) > max(1, _RS_PLAN_CAP):
+        del _RS_PLANS[next(iter(_RS_PLANS))]
+        PLAN_COUNTS["rs_evicted"] += 1
+
+
+def _unbind_plans(pool) -> None:
+    """Drop every memoized plan's references to ``pool`` (replaced by growth): the pool and the peers' views."""
+    for plan in _RS_PLANS.values():
+        if plan.pool is pool:
+            plan.pool, plan.peers, plan.replaced = None, [None, None], True
+            PLAN_COUNTS["rs_unbound"] += 1
+
+
+def release_group(group) -> None:
+    """Drop the memoized plans of ``group`` (their strong references to the group, its staging pool and the
+    peers' views). Call on every rank before the group is destroyed; a later call on a group of the same ranks
+    decides again as a first call does."""
+    gid = id(group)
+    for k in [k for k in _RS_PLANS if k[0] == gid]:
+        del _RS_PLANS[k]
 
 
 class _RSPlan:
     __slots__ = ("group", "epoch", "world", "rank", "n", "chunk", "out_shape", "cast", "p2p", "pkey", "pool",
-                 "peers", "kernel", "grid")
+                 "peers", "replaced", "kernel", "grid")
 
     def __init__(self, group, world, rank, partial, root_dtype, p2p):
         self.group = group                      # strong ref: the key's id(group) cannot be reused meanwhile
@@ -1097,13 +1132,14 @@ class _RSPlan:
         self.pkey = (partial.device, _group_key(group), partial.dtype)   # _sym_in_pool's registry key
         self.pool = None
         self.peers = [None, None]
+        self.replaced = False       # growth replaced the pool this plan was bound to (unbound, not yet re-bound)
         self.kernel = p2p_allreduce_kernel(world, push=False, in_bf16=partial.dtype == torch.bfloat16,
                                            out_bf16=False, vec=1) if p2p else None
         self.grid = ((self.chunk + 1023) // 1024,)
 
 
 def plan_counts() -> dict:
-    return {**PLAN_COUNTS, "rs_plans": len(_RS_PLANS), "memo": _PLAN_MEMO}
+    return {**PLAN_COUNTS, "rs_plans": len(_RS_PLANS), "rs_plan_cap": _RS_PLAN_CAP, "memo": _PLAN_MEMO}
 
 
 def _tree_reduce_scatter_p2p(partial: torch.Tensor, group, plan: _RSPlan | None = None) -> torch.Tensor:
@@ -1123,9 +1159,9 @@ def _tree_reduce_scatter_p2p(partial: torch.Tensor, group, plan: _RSPlan | None 
         chunk = n // world
         pool = _sym_in_pool(n, partial.device, group, partial.dtype)
         if plan is not None:
-            if plan.pool is not None:
+            if plan.pool is not None or plan.replaced:     # growth replaced (and unbound) the pool it was bound to
                 PLAN_COUNTS["rs_pool_rebinds"] += 1
-            plan.pool, plan.peers = pool, [None, None]
+            plan.pool, plan.peers, plan.replaced = pool, [None, None], False
     inp, handle = pool.stage()
     if partial.data_ptr() != inp.data_ptr():
         inp[:n].copy_(partial.view(-1))
@@ -1212,16 +1248,14 @@ def _tree_reduce_scatter_first(partial, group, root_dtype):
             remember = False                  # the next call decides again, as it always has
         else:
             if plan is not None:
-                _RS_PLANS[key] = plan
-                PLAN_COUNTS["rs_built"] += 1
+                _remember_plan(key, plan)
             _note_transport("p2p", _tree_reduce_scatter_p2p)
             res = mine.view(out_shape)
             return res.to(torch.bfloat16) if (root_dtype or partial.dtype) == torch.bfloat16 else res
 
     cast = (root_dtype or partial.dtype) == torch.bfloat16
     if remember:
-        _RS_PLANS[key] = _RSPlan(group, world, dist.get_rank(group), partial, root_dtype, False)
-        PLAN_COUNTS["rs_built"] += 1
+        _remember_plan(key, _RSPlan(group, world, dist.get_rank(group), partial, root_dtype, False))
     return _tree_reduce_scatter_nccl(partial, group, world, out_shape, cast)
 
 

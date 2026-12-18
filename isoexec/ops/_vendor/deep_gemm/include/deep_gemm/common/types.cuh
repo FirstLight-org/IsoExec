@@ -52,6 +52,8 @@ struct EpilogueOperatorArgs {
     float clamp_value = 0.0f;  // Zero disables clamping
     uint32_t* clamped_count = nullptr;
     uint32_t* clamp_count_ready = nullptr;  // Per-stream GPU launch tag for in-kernel initialization
+    // IsoExec (DeepGEMM 2.8.1 port): the FP8 output SFD in the 128x4 tiled layout
+    bool is_sfd_128x4 = false;
 };
 
 static constexpr uint32_t kNumDeviceLocalityDomains = 2;

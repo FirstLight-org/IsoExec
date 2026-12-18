@@ -129,7 +129,7 @@ def _worker(rank, world, port, form, widen, sleep_cycles, rounds, out_q):
         if got is None:
             fails.append(f"padded leg: the site declined M={M} (form {form}, W {world})")
         else:
-            st = ce._STATES[(id(group), dev.index)]
+            st = ce._STATES[(id(group), dev.index, True)]
             for k in range(rounds * 5):
                 st.node.fill_(float("nan"))
                 torch.cuda.synchronize()
