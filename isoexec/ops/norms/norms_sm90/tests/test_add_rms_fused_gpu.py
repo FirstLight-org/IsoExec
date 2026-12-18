@@ -1,7 +1,7 @@
-"""Fused residual join + RMSNorm (``sm90_add_rms_v1``) is the unfused program, bit for bit, forward and backward.
+"""Fused residual join + RMSNorm (``sm90_add_rms_v2``) is the unfused program, bit for bit, forward and backward.
 
 The unfused program is what the captured graph runs without the fusion pass: ``h = residual + x``
-(``aten.add`` on two bf16 tensors) and then the bound ``sm90_rms_v1`` norm (``ops.rms_norm``, with its
+(``aten.add`` on two bf16 tensors) and then the bound ``sm90_rms_v2`` norm (``ops.rms_norm``, with its
 C++ autograd). Both outputs (``norm(h)`` and ``h``) and every gradient (x, residual, weight) are
 compared as integer views.
 """
@@ -14,6 +14,7 @@ import torch
 from isoexec.ops._testing import bitwise_equal
 from isoexec.ops.norms.norms_sm90 import ops as O
 from isoexec.ops.norms.norms_sm90 import reference as R
+from isoexec.ops.norms.norms_sm90 import reference_v2 as R2
 from isoexec.ops.norms.norms_sm90.tests.test_sm90 import rows, weight
 
 pytestmark = pytest.mark.skipif(
@@ -44,7 +45,7 @@ def test_forward_matches_unfused_and_recipe(m, n, zero_centered):
         y_ref = O.rms_norm(h_ref, w, EPS, zero_centered)
     assert bitwise_equal(h, h_ref)
     assert bitwise_equal(y, y_ref)
-    ry, rh = R.add_rms_norm(x, r, w, EPS, zero_centered)
+    ry, rh = R2.add_rms_norm(x, r, w, EPS, zero_centered)
     assert bitwise_equal(h, rh) and bitwise_equal(y, ry)
 
 

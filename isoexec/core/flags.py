@@ -1118,8 +1118,8 @@ FLAGS: List[Flag] = [
         "fuse the residual join + RMSNorm consuming a row-parallel output into the owner Lamport kernel",
         DEPLOYMENT,
         (TRAIN, ENGINE),
-        notes="Launch structure only: the epilogue is norms recipe v1 (add_rms_fwd's per-row program, same "
-        "lane chain, fold, rstd and roundings) on the bf16 root. Wired by the residual+norm fusion pass on "
+        notes="Launch structure only: the epilogue is norms RMS recipe v2 (rms_fwd<RES=true>'s per-row program, "
+        "same A chains per lane, fold, rstd and roundings) on the bf16 root. Wired by the residual+norm fusion pass on "
         "proven single-consumer pairs; no-grad forwards only; admitted per class by a group-agreed bit compare "
         "against the legacy reduction followed by the bound unfused add+norm. Requires ISOEXEC_PIK_OWNER_AR=1.",
     ),
@@ -1133,6 +1133,48 @@ FLAGS: List[Flag] = [
         notes="Schedule only: built with CUTLASS_ENABLE_GDC_FOR_SM90, every kernel schedule waits on its "
         "predecessor before its first global access and triggers its dependents after its last mainloop tile; "
         "no operand or rounding changes. Read once per process by the extension.",
+    ),
+    Flag(
+        "ISOEXEC_NORMS_SM90_PDL",
+        "1",
+        ("both",),
+        "launch the sm90 RMS / add+RMS / gated norm forward kernels with programmatic dependent launch",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Schedule only (norms_sm90/csrc/plan.h::fwd_pdl): every forward kernel waits on its predecessor "
+        "(griddepcontrol.wait) before its first global access; no operand or rounding changes. Off for a value "
+        "starting with 0, f or n. Read once per process by the extension.",
+    ),
+    Flag(
+        "ISOEXEC_ROPE_SM90_PDL",
+        "1",
+        ("both",),
+        "launch the sm90 q/k norm + RoPE warp-plan forward with programmatic dependent launch",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Schedule only (rope_sm90/csrc/qknorm.cu::qk_pdl): the kernel waits on its predecessor before any "
+        "global access. Off for a value starting with 0, f or n. Read once per process by the extension.",
+    ),
+    Flag(
+        "ISOEXEC_ROPE_SM90_QK_WARP",
+        "1",
+        ("both",),
+        "run the sm90 q/k norm + RoPE forward one warp per row (0: the per-row CTA plan)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Execution plan only (rope_sm90/csrc/qknorm.cu::warp_plan): both plans evaluate the same balanced "
+        "tree and roundings, bit for bit (tests/test_qk_warp_plan_gpu.py). The plan is a function of this "
+        "switch, the dtype (bf16) and the shapes only: an operand or cos/sin table its 16-byte / float2 loads "
+        "cannot address is copied to an aligned buffer, never sent to the other plan "
+        "(tests/test_qk_operand_layout_gpu.py). Off for a value starting with 0. Read once per process by "
+        "the extension.",
+    ),
+    Flag(
+        "ISOEXEC_GQA_SM100_CHECK", "", ("both",),
+        "read the sm100 GQA plan's overflow flag back on the host after every uncaptured call (test batteries)",
+        DIAGNOSTIC, (TRAIN, ENGINE),
+        notes="attention/gqa_sm100/csrc/host.cu: set (any value) adds a device-to-host copy and a check; the "
+        "kernels and their outputs are unchanged.",
     ),
     Flag(
         "ISOEXEC_PIK_OWNER_PDL",
@@ -1717,6 +1759,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_PIK_OWNER_COMBINE",
     "ISOEXEC_MOE_ROUTER_O2",
     "ISOEXEC_NATIVE_NORM_MEMO",
+    "ISOEXEC_NORMS_SM90_PDL",
     "ISOEXEC_PACKED_META_CACHE",
     "ISOEXEC_PIK",
     "ISOEXEC_PIK_AR_CROSSOVER",
@@ -1745,6 +1788,8 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_OWNER_ROUTE",
     "ISOEXEC_PIK_P2P",
     "ISOEXEC_PIK_SCHED_RACE",
+    "ISOEXEC_ROPE_SM90_PDL",
+    "ISOEXEC_ROPE_SM90_QK_WARP",
     "ISOEXEC_SHARD_SAMPLER",
     "ISOEXEC_TARGET_BATCH",
     "ISOEXEC_TRAINER_BUCKET_PACK",
@@ -1765,6 +1810,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
                                        "is the policy's id-ordered chain, so no bit depends on it",
     "ISOEXEC_GDN_CPR_DECODE_TUNE": "engine-only execution choice (decode CTAs per head, measured per process); "
                                    "every split gives the same bits, so processes and ranks may differ",
+    "ISOEXEC_GQA_SM100_CHECK": "test-battery host readback of the sm100 GQA plan's overflow flag; kernels and "
+                               "outputs are unchanged, so processes may differ",
     "ISOEXEC_VLLM_EXACT_SLEEP": "engine sleep level / host-backup policy; the bytes a forward reads after the "
                                 "weight update are the same at level 1 and exact level 2, so processes may differ",
     "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
