@@ -136,6 +136,32 @@ def test_experts_split_along_their_etp_axes(etp_size):
         assert global_shape(root, name, local, tp_size=2, side="trainer", etp_size=etp_size) == full[name].shape
 
 
+@pytest.mark.parametrize(("tp_size", "tp_rank", "etp_size", "etp_rank"), [(4, 3, 2, 1), (1, 0, 2, 1), (2, 0, 4, 3)])
+def test_experts_split_over_an_etp_other_than_tp(tp_size, tp_rank, etp_size, etp_rank):
+    """EP>1 with expert tensor parallelism: expert tensors split over ETP by the ETP rank, whatever TP is (TP=1
+    included); the shared expert and router keep the TP rule."""
+    root = nn.Module()
+    root.moe = inn.MoE(hidden=8, num_experts=2, top_k=1, intermediate=16, shared_intermediate=8)
+    full = {name: torch.randn(parameter.shape) for name, parameter in root.named_parameters()}
+
+    shard_parameter_shapes(root, tp_size=tp_size, side="trainer", etp_size=etp_size)
+
+    width = 16 // etp_size
+    shapes = {name: tuple(value.shape) for name, value in root.named_parameters()}
+    assert shapes["moe.experts.1.gate"] == (width, 8) and shapes["moe.experts.0.down"] == (8, width)
+    assert shapes["moe.shared.gate"] == (8 // tp_size, 8) and shapes["moe.router.weight"] == (2, 8)
+    lo = etp_rank * width
+    for name, expected in (("moe.experts.1.up", full["moe.experts.1.up"][lo:lo + width]),
+                           ("moe.experts.1.down", full["moe.experts.1.down"][:, lo:lo + width])):
+        local = slice_weight(root, name, full[name], tp_size=tp_size, tp_rank=tp_rank, side="trainer",
+                             etp_size=etp_size, etp_rank=etp_rank)
+        assert torch.equal(local, expected)
+        assert global_shape(root, name, local, tp_size=tp_size, side="trainer", etp_size=etp_size) == full[name].shape
+    with pytest.raises(ValueError, match="need this rank's ETP rank"):
+        slice_weight(root, "moe.experts.1.up", full["moe.experts.1.up"], tp_size=tp_size, tp_rank=tp_rank,
+                     side="trainer", etp_size=etp_size)
+
+
 @pytest.mark.parametrize("case", ["tie", "heads", "below", "segments", "stride", "strided_segments"])
 def test_invalid_declarations_fail_without_changing_parameters(source, monkeypatch, case):
     target = clone_graph_module(source)

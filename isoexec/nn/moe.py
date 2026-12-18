@@ -41,10 +41,13 @@ SEAM_ROW_PARALLEL = "row_parallel"  # moe.shared_expert: the fc2 K-reduction cal
 SEAM_TP_COPY = "tp_copy"  # moe.shared_expert: the fc1 input wire (identity fwd, TP sum bwd)
 SEAM_N_LEAVES = "n_leaves"  # moe.expert_mlp: the leaves this rank folds (G // ETP)
 SEAM_OWNER_GROUP = "owner_group"  # moe.combine: the expert-tensor group whose two fc2 trees it owns
+SEAM_DGRAD_GROUP = "dgrad_group"  # moe.expert_mlp: the expert-tensor group finishing FC1's input-gradient tree
 
 # Record EP transport while retaining each stage's numerical identity.
 EP_DISPATCH = "owner_a2a"  # moe.expert_mlp: tokens to their expert's owner and the rows back
 EP_FOLD = "owner_fold"  # moe.combine: the owner already folded the k terms; this adds the shared one
+#: moe.expert_mlp at EP>1, ETP>1: the owner group gathers its routes, finishes the FC2 tree, keeps its own rows
+ETP_OWNER_TREE = "etp_gather_tree"
 
 
 def expert_range(num_experts: int, ep: int, ep_rank: int, *, site: str) -> tuple[int, int]:
@@ -429,12 +432,20 @@ class MoE(Component):
         self, placement: Placement, *, ep: int, ep_rank: int, etp: int, tp_copy, owner: bool
     ) -> None:
         """Wrap expert execution and combine with EP or ETP movement, preserving their resolved
-        implementation IDs. EP and ETP greater than one are mutually exclusive.
+        implementation IDs.
 
         Owner mode passes partials and the reduction group to combine together. The kernel
         checks this deferred layout bitwise against the in-place trees and falls back across the
         group on disagreement. Expert terms retain ascending global order across layouts.
+
+        EP and ETP both greater than one (trainer): an expert's owner is its expert-tensor group. The expert binding
+        folds this rank's ``leaves // etp`` FC2 leaves and finishes its backward's FC1 input-gradient tree over the
+        group (``dgrad_group``); the dispatch gathers the group's routes, finishes the FC2 tree and applies the
+        after-FC2 routing weight (``expert_parallel._etp_owner_rows``).
         """
+        if etp > 1 and ep > 1:
+            self._install_expert_tensor_owner(placement, ep=ep, ep_rank=ep_rank, etp=etp)
+            return
         if etp > 1:
             from isoexec.ops.moe.expert_parallel import expert_reduce
 
@@ -447,7 +458,16 @@ class MoE(Component):
                     f"owns whole leaves of the fixed tree)"
                 )
             n_leaves = fc2_leaves // etp
-            inner = _seams.bind_seam(base, site=f"{self.site}.experts", **{SEAM_N_LEAVES: n_leaves})
+            # FC1's input gradient at EP=1 (ETP is the TP group): a provider with the dgrad leaf tree finishes it
+            # over the group in FP32 and rounds once (``autograd._fc1_dgrad``), exactly as at EP>1, so the routed x
+            # takes no tp_copy (that would sum the already complete gradient again). A provider without it keeps
+            # tp_copy's tree over per-rank BF16 roots, which is not the unsharded tree (recorded as ``dgrad``).
+            # Decided by the provider alone, so identically on every rank.
+            leaf_dgrad = _seams.accepts_kw(base.fn, SEAM_DGRAD_GROUP)
+            seams_kw: dict[str, Any] = {SEAM_N_LEAVES: n_leaves}
+            if leaf_dgrad:
+                seams_kw[SEAM_DGRAD_GROUP] = placement.etp.group
+            inner = _seams.bind_seam(base, site=f"{self.site}.experts", **seams_kw)
             # A single rounded leaf can travel losslessly as bf16 when the kernel supports it.
             # Multi-leaf roots stay fp32; the owner widens compact leaves before the rank tree.
             compact_root = owner and n_leaves == 1 and getattr(base.fn, "supports_compact_root", False)
@@ -457,6 +477,7 @@ class MoE(Component):
                 group=placement.etp.group,
                 deferred=owner,
                 tp_copy=tp_copy,
+                x_tp_copy=not leaf_dgrad,
                 compact_root=compact_root,
             )
             self.slots.expert_mlp = BoundOp(
@@ -464,7 +485,8 @@ class MoE(Component):
                 base.impl,
                 base.version,
                 base.provider,
-                {**inner.inputs, "etp": etp, "fc2_leaves_local": n_leaves},
+                {**inner.inputs, "etp": etp, "fc2_leaves_local": n_leaves,
+                 "dgrad": "etp_leaf_tree_fp32" if leaf_dgrad else "tp_copy_bf16_roots"},
                 fn,
                 owns=base.owns,
             )
@@ -518,6 +540,40 @@ class MoE(Component):
                 owns=combine.owns,
             )
 
+
+    def _install_expert_tensor_owner(self, placement: Placement, *, ep: int, ep_rank: int, etp: int) -> None:
+        """Bind EP dispatch whose expert owners are expert-tensor groups (EP > 1, ETP > 1)."""
+        from isoexec.ops.moe.expert_parallel import ep_combine, expert_dispatch
+
+        if placement.side != "trainer":
+            raise PlacementError(f"{self.site}: EP={ep} with ETP={etp} is a trainer placement; engines hold whole "
+                                 f"experts at EP>1")
+        if not self.weight_after_fc2:
+            raise PlacementError(f"{self.site}: EP={ep} with ETP={etp} applies the routing weight after the complete "
+                                 f"FC2 tree (weight_after_fc2); this row weights before FC2")
+        base, combine = self.slots.resolved()["expert_mlp"], self.slots.resolved()["combine"]
+        fc2_leaves = int(base.inputs["leaves"])
+        if etp > fc2_leaves or fc2_leaves % etp:
+            raise PlacementError(
+                f"{self.site}: expert fc2 leaves {fc2_leaves} not divisible by etp={etp} (every rank owns whole "
+                f"leaves of the fixed tree)"
+            )
+        n_leaves = fc2_leaves // etp
+        inner = _seams.bind_seam(base, site=f"{self.site}.experts",
+                                 **{SEAM_N_LEAVES: n_leaves, SEAM_DGRAD_GROUP: placement.etp.group})
+        fn = expert_dispatch(inner.fn, ep=ep, ep_rank=ep_rank, ep_group=placement.ep.group, combine=combine.fn,
+                             placement=placement)
+        self.slots.expert_mlp = BoundOp(
+            base.op, base.impl, base.version, base.provider,
+            {**inner.inputs, "ep": ep, "ep_movement": EP_DISPATCH, "dispatch_shard": placement.tp.size,
+             "etp": etp, "fc2_leaves_local": n_leaves, "etp_movement": ETP_OWNER_TREE},
+            fn, owns=base.owns,
+        )
+        self.slots.combine = BoundOp(
+            combine.op, combine.impl, combine.version, combine.provider,
+            {**combine.inputs, "ep": ep, "ep_movement": EP_FOLD},
+            ep_combine(combine.fn, ep=ep), owns=combine.owns,
+        )
 
     def held_experts(self) -> list[_Expert]:
         """This rank's experts in ascending global expert order -- the combine's fold order."""

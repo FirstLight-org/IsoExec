@@ -384,3 +384,70 @@ def fc2_compact_root(x, down, plan, *, out=None):
     return FP32; this explicit storage option cannot represent multi-leaf roots.
     """
     return _gemm(x, down, plan, 1, False, out=out, narrow=True)
+
+
+def fc1_dgrad_leaves(di, gate_up, plan: GroupedPlan, *, leaves=8):
+    """FC1's input gradient ``di @ gate_up[e]`` as an FP32 leaf-tree root, K-cut like FC2 (``spec.DGRAD_REDUCER``).
+
+    ``di`` is ``[R, 2I]`` as ``[d_gate | d_up]`` and ``gate_up`` is ``[E, 2I, H]`` as ``[gate; up]``. Leaf ``l`` of
+    ``leaves`` is gate rows ``l*I/leaves..`` followed by the same up rows: one K16 chain in that order, rounded to the
+    operand dtype, then the adjacent FP32 tree (lower leaf on the left). An ETP rank holding gate and up rows
+    ``r*I..(r+1)*I`` of the unsharded expert therefore computes the complete subtree of global leaves
+    ``r*leaves..(r+1)*leaves-1``, and the cross-rank tree over those roots is the unsharded tree. The caller rounds
+    the root once. The operands are reordered leaf-major so FC2's kernel runs them unchanged.
+
+    The reordered weight is built ``DGRAD_WEIGHT_CHUNK_BYTES`` at a time over the output columns H (64-column
+    multiples): each output element is the same K chain whatever columns share its launch, so the chunks give the
+    unchunked bits, and the transient copy is bounded instead of the whole ``[E, H, 2I]`` (1 GiB for Qwen3.5-35B-A3B's
+    256 experts). The chunk count is a function of the weight's shape only.
+    """
+    _check(di, dtype=(torch.bfloat16, torch.float16), ndim=2)
+    _check(gate_up, dtype=di.dtype, device=di.device, ndim=3, contiguous=False)
+    rows, k2 = di.shape
+    experts, k2w, hidden = gate_up.shape
+    if k2 != k2w or k2 % (2 * leaves):
+        raise ValueError(f"dgrad: d_gate_up width {k2} does not match gate_up {k2w} in {leaves} leaves")
+    di_leaf = leaf_major_di(di, leaves)
+    cols = dgrad_chunk_columns(experts, k2, hidden, gate_up.element_size())
+    if cols >= hidden:
+        return _gemm(di_leaf, leaf_major_weight(gate_up, leaves), plan, leaves, False)
+    out = torch.empty((rows, hidden), device=di.device, dtype=torch.float32)
+    for n0 in range(0, hidden, cols):
+        n1 = min(hidden, n0 + cols)
+        out[:, n0:n1].copy_(_gemm(di_leaf, leaf_major_weight(gate_up[:, :, n0:n1], leaves), plan, leaves, False))
+    return out
+
+
+#: Upper bound of the leaf-major weight copy one ``fc1_dgrad_leaves`` launch materialises (speed/memory only).
+DGRAD_WEIGHT_CHUNK_BYTES = 256 << 20
+
+
+def dgrad_chunk_columns(experts: int, k2: int, hidden: int, element_size: int) -> int:
+    """Output columns per launch: all of H when the whole copy fits the bound (or H is not a multiple of 64),
+    else the largest multiple of 64 whose copy does."""
+    per_col = experts * k2 * element_size
+    if hidden % 64 or per_col * hidden <= DGRAD_WEIGHT_CHUNK_BYTES:
+        return hidden
+    return max(64, DGRAD_WEIGHT_CHUNK_BYTES // per_col // 64 * 64)
+
+
+def leaf_major_di(di, leaves):
+    """``di`` with K reordered leaf-major (gate cols of leaf 0, up cols of leaf 0, gate cols of leaf 1, ...)."""
+    rows, k2 = di.shape
+    width = k2 // (2 * leaves)
+    # contiguous(): at one leaf the permutation is a plain transpose, which reshape returns as a strided view
+    return di.reshape(rows, 2, leaves, width).transpose(1, 2).reshape(rows, k2).contiguous()
+
+
+def leaf_major_weight(gate_up, leaves):
+    """``gate_up [E, 2I, N]`` (any N-column slice) transposed to ``[E, N, 2I]`` with K leaf-major, contiguous."""
+    experts, k2, hidden = gate_up.shape
+    width = k2 // (2 * leaves)
+    w_leaf = gate_up.reshape(experts, 2, leaves, width, hidden).permute(0, 4, 2, 1, 3).reshape(experts, hidden, k2)
+    return w_leaf.contiguous()
+
+
+def leaf_major_operands(di, gate_up, leaves):
+    """``(di', w')`` with K reordered leaf-major (gate rows of leaf 0, up rows of leaf 0, gate rows of leaf 1, ...)
+    and the weight transposed to ``[E, H, 2I]`` (K contiguous), so ``di' @ w'[e].T == di @ gate_up[e]``."""
+    return leaf_major_di(di, leaves), leaf_major_weight(gate_up, leaves)
