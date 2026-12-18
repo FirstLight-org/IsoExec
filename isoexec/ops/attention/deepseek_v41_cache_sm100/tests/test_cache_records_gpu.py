@@ -5,10 +5,11 @@ graph); the sparse-attention leaf reading the records == the leaf reading the tr
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops, reference as ref, spec
 from isoexec.ops.attention.deepseek_v41_cache_sm100._extension import extension
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 
 
 def _cfg():

@@ -28,23 +28,14 @@ if TYPE_CHECKING:
 #: ``ops/mm/mm_sm90/segments.schedule``); FP32 partial sums, the adjacent tree inside a shard and then over the
 #: shards, ONE rounding at the root. There is no other recipe and no switch.
 RECIPE = "policy_segtree"
-#: SM90 keeps main's recipe until the policy recipe is checked on an H100: G leaves of the placement's leaf dtype
-#: (``ISOEXEC_PIK_LEAF_DTYPE`` on the bridge path), the balanced FP32 tree, one rounding at the root.
-SM90_RECIPE = "pik_tree"
-
-
-def _sm90_keeps_pik_tree() -> bool:
-    from isoexec.ops._dispatch import current_arch
-
-    return current_arch() == "sm90"
 
 
 def row_parallel_recipe() -> str:
-    return SM90_RECIPE if _sm90_keeps_pik_tree() else RECIPE
+    return RECIPE
 
 
 def row_parallel_impl(scattered: bool = False) -> str:
-    return row_parallel_recipe() + ("_rs" if scattered else "")
+    return RECIPE + ("_rs" if scattered else "")
 
 
 _sm90_notice_emitted = False
@@ -65,8 +56,9 @@ def _reducer_segments():
         if not _sm90_notice_emitted:
             _sm90_notice_emitted = True
             print(
-                "[ISOEXEC] SM90_ROW_PARALLEL_UNVERIFIED: policy_segtree uses one segment per shard "
-                "on SM90. H100 bitwise and performance checks are pending.",
+                "[ISOEXEC] SM90_ROW_PARALLEL_TP8_UNVERIFIED: policy_segtree uses one segment per shard on SM90. "
+                "Its bits are verified and its speed is measured on H100 at TP1, TP2 and TP4; TP8 has not been "
+                "verified on 8 GPUs.",
                 file=sys.stderr, flush=True,
             )
     else:
@@ -76,8 +68,6 @@ def _reducer_segments():
 
 def recipe_record(d_max: int) -> dict:
     """What two parties compare: the recipe, the declared d_max and the GEMM schedule the shards are cut by."""
-    if _sm90_keeps_pik_tree():
-        return {"recipe": SM90_RECIPE, "d_max": int(d_max), "schedule_digest": None}
     try:
         digest = _reducer_segments().schedule_digest()
     except ShardError:          # a host without a GEMM reducer (the plain-torch reference) cuts nothing
@@ -86,19 +76,14 @@ def recipe_record(d_max: int) -> dict:
 
 
 _POLICY_PLANS: dict = {}
-_AS_IS = object()
 
 
 def site_plan(plan, k_full: int, out_features):
     """The reduction plan of one row-parallel site: d_max (the declared leaf count) shards of the policy's G
     segments each, FP32 leaves. A row-parallel weight's output width is not sharded, so the weight's own N is the
-    region width on every rank. On SM90 (``pik_tree``) the caller's plan, as is."""
-    key = (plan.num_leaves, getattr(plan, "leaf_dtype", None), int(k_full), out_features)
+    region width on every rank."""
+    key = (plan.num_leaves, int(k_full), out_features)
     hit = _POLICY_PLANS.get(key)
-    if hit is None and _sm90_keeps_pik_tree():
-        hit = _POLICY_PLANS[key] = _AS_IS
-    if hit is _AS_IS:
-        return plan
     if hit is None:
         d_max = plan.num_leaves
         try:
@@ -125,11 +110,6 @@ def _reduction_plan(placement: Placement):
     ensure_pik()
     from pik import ReductionPlan  # type: ignore
 
-    if _sm90_keeps_pik_tree():
-        return ReductionPlan(
-            num_leaves=int(placement.leaves),
-            leaf_dtype=torch.bfloat16 if placement.leaf_dtype == "bf16" else torch.float32,
-        )
     # The declared d_max; the recipe keeps FP32 partial sums whatever leaf dtype the placement names.
     return ReductionPlan(num_leaves=int(placement.leaves), leaf_dtype=torch.float32)
 
@@ -236,31 +216,29 @@ def bind_row_parallel(*, tp_group: torch.distributed.ProcessGroup, site: str, sp
     """
     from isoexec.ops._resolve import resolution
     from isoexec.ops.collectives.pik_bootstrap import ensure_pik
-    from isoexec.ops.collectives.pik_tp_invariant import _leaf_dtype, _num_leaves
+    from isoexec.ops.collectives.pik_tp_invariant import _num_leaves
 
     tp = tp_group.size()
-    pik_tree = _sm90_keeps_pik_tree()
-    leaves, dtype = _num_leaves(), _leaf_dtype() if pik_tree else torch.float32
+    leaves = _num_leaves()
     if tp > leaves or leaves % tp:
         raise ShardError(f"{site}: TP={tp} must divide leaves={leaves}")
-    plan = ensure_pik().ReductionPlan(num_leaves=leaves, leaf_dtype=dtype)
+    plan = ensure_pik().ReductionPlan(num_leaves=leaves, leaf_dtype=torch.float32)
     scattered = sp and tp > 1
     make = _make_row_parallel_rs if scattered else _make_row_parallel
     fn = make(tp=tp, rank=tp_group.rank(), group=tp_group, get_plan=lambda: plan)
-    if pik_tree:
-        inputs = {"tp": tp, "leaves": plan.num_leaves,
-                  "leaf_dtype": "bf16" if plan.leaf_dtype == torch.bfloat16 else "fp32"}
-    else:
-        inputs = {"tp": tp, "leaves": plan.num_leaves, "leaf_dtype": "fp32",
-                  "schedule_digest": recipe_record(plan.num_leaves)["schedule_digest"]}
     return resolution(
         "collectives.row_parallel", row_parallel_impl(scattered), fn,
-        provider="ops.collectives", site=site, inputs=inputs,
+        provider="ops.collectives", site=site,
+        inputs={"tp": tp, "leaves": plan.num_leaves, "leaf_dtype": "fp32",
+                "schedule_digest": recipe_record(plan.num_leaves)["schedule_digest"]},
     )
 
 
-def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
-    """Reduce projection partials with the fixed tree and retain this SP rank's token slice."""
+def make_row_parallel_rs(
+    placement: Placement, *, region_for_width=None,
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Reduce projection partials with the fixed tree and retain this SP rank's token slice. ``region_for_width``:
+    as ``make_row_parallel``'s, so the kept rows have its bits."""
     _tree_domain(placement, "make_row_parallel_rs")
     tp, rank, group = placement.tp.size, placement.tp.rank, placement.tp.group
     if tp < 2 or group is None:
@@ -272,11 +250,11 @@ def make_row_parallel_rs(placement: Placement) -> Callable[[torch.Tensor, torch.
             plan_box.append(_reduction_plan(placement))
         return plan_box[0]
 
-    return _make_row_parallel_rs(tp=tp, rank=rank, group=group, get_plan=_plan)
+    return _make_row_parallel_rs(tp=tp, rank=rank, group=group, get_plan=_plan, region_for_width=region_for_width)
 
 
 def _make_row_parallel_rs(
-    *, tp: int, rank: int, group: object, get_plan: Callable[[], ReductionPlan],
+    *, tp: int, rank: int, group: object, get_plan: Callable[[], ReductionPlan], region_for_width=None,
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Build the existing scattered projection and autograd callable for a resolved TP group."""
     def _forward(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -284,7 +262,8 @@ def _make_row_parallel_rs(
         from pik.linear import row_parallel_linear_rs  # type: ignore
 
         k_full = int(w.shape[1]) * tp
-        plan = site_plan(plan, k_full, int(w.shape[0]))
+        width = int(w.shape[0])
+        plan = site_plan(plan, k_full, region_for_width(width) if region_for_width else width)
         with torch.no_grad():
             return row_parallel_linear_rs(
                 x, w, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, group=group, out_dtype=x.dtype
@@ -336,24 +315,13 @@ def make_row_parallel_partial(placement: Placement) -> Callable[..., torch.Tenso
             plan_box.append(_reduction_plan(placement))
         return plan_box[0]
 
-    pik_tree = _sm90_keeps_pik_tree()
-
     def wire_dtype() -> torch.dtype:
-        if pik_tree:
-            plan = _plan()
-            # row_parallel_linear / ti_gemm: bf16 on the wire only when this rank's partial IS a leaf.
-            return torch.bfloat16 if (plan.bf16_leaves and plan.leaves_per_rank(tp) == 1) else torch.float32
         return torch.float32        # a rank hands over the FP32 root of its shard, whatever its segment count
 
     def finish(part: torch.Tensor, out_dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-        plan = _plan()
+        _plan()
         from pik.allreduce import tree_all_reduce  # type: ignore
 
-        if pik_tree:
-            full = tree_all_reduce(part, group=group)
-            if plan.bf16_leaves:
-                full = full.to(torch.bfloat16)
-            return full.to(out_dtype)
         return tree_all_reduce(part, group=group).to(out_dtype)     # the one rounding, at the root
 
     def partial(x: torch.Tensor, w: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
@@ -364,7 +332,7 @@ def make_row_parallel_partial(placement: Placement) -> Callable[..., torch.Tenso
         lead, k_local = x.shape[:-1], x.shape[-1]
         k_full = int(w.shape[1]) * tp
         plan = site_plan(base, k_full, int(w.shape[0]))
-        if out is None and not pik_tree:
+        if out is None:
             out = torch.empty((x.numel() // k_local, int(w.shape[0])), device=x.device, dtype=torch.float32)
         with torch.no_grad():
             part = ti_gemm(x.reshape(-1, k_local), w, plan=plan, tp_size=tp, tp_rank=rank, k_full=k_full, out=out)

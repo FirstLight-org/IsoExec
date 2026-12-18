@@ -876,17 +876,18 @@ def _wire_bf16(partial, group) -> bool:
 
 
 def _unified_owner_core(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool,
-                        weight_after_fc2: bool = False) -> str:
+                        weight_after_fc2: bool = False, prob_by_row: bool = False) -> str:
     """Generate unified owner arithmetic: seed routed fp32 sum from its first term, preserving signed zero.
     Keep the shared bf16 root and gate-product rounds, then narrow their sum once at the store.
     Padded owner slots read safe rows and are discarded by [:T] copy-out."""
-    if weight_after_fc2 and routed_bf16:
-        raise ValueError("After-FC2 owner requires FP32 routed wire")
     stores = "".join(f"    tl.store(out{i} + goff, result, mask=hmask)\n" for i in range(world))
     routed_tree = _named_tree_src(world, routed_bf16, inp="rin", tmp="rt", base="rbase", indent="        ")
     if weight_after_fc2:
-        routed_tree += """        prob_t = tl.minimum(global_t, T - 1)
-        route_prob_bf = tl.load(route_probs_ptr + prob_t * K + j).to(tl.bfloat16)
+        # The weight of the j-th ascending-expert route: either the [T,K] ascending-expert gather of the router's
+        # probabilities, or (prob_by_row) the FC1 plan's per-permuted-row copy of the same FP32 value at ``row``.
+        prob_load = ("tl.load(route_probs_ptr + row)" if prob_by_row
+                     else "tl.load(route_probs_ptr + tl.minimum(global_t, T - 1) * K + j)")
+        routed_tree += f"""        route_prob_bf = {prob_load}.to(tl.bfloat16)
         route_root_bf = rt0.to(tl.bfloat16)
         rt0 = (route_root_bf.to(tl.float32) * route_prob_bf.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
 """
@@ -933,7 +934,7 @@ def kernel({args}, out_base, T, H, K: tl.constexpr, BLOCK: tl.constexpr):
 
 
 def _unified_push_src(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool,
-                      weight_after_fc2: bool = False) -> str:
+                      weight_after_fc2: bool = False, prob_by_row: bool = False) -> str:
     args = [f"rin{i}" for i in range(world)] + ["rows_ptr"]
     if weight_after_fc2:
         args.append("route_probs_ptr")
@@ -944,19 +945,20 @@ def _unified_push_src(world: int, k: int, routed_bf16: bool, shared: bool, share
     args += [f"out{i}" for i in range(world)]
     return _UNIFIED_PUSH_TMPL.format(
         args=", ".join(args),
-        core=_unified_owner_core(world, k, routed_bf16, shared, shared_bf16, gated, weight_after_fc2)
+        core=_unified_owner_core(world, k, routed_bf16, shared, shared_bf16, gated, weight_after_fc2, prob_by_row)
     )
 
 
 @functools.cache
 def _unified_owner_push_kernel(world: int, k: int, routed_bf16: bool, shared: bool, shared_bf16: bool, gated: bool,
-                               weight_after_fc2: bool = False):
+                               weight_after_fc2: bool = False, prob_by_row: bool = False):
     tag = f"_unified_owner_push_c{world}_k{k}_r{'bf16' if routed_bf16 else 'fp32'}" + (
         f"_s{'bf16' if shared_bf16 else 'fp32'}{'_gated' if gated else ''}" if shared else "_noshared"
     )
     if weight_after_fc2:
-        tag += "_after_fc2"
-    return _load(tag, _unified_push_src(world, k, routed_bf16, shared, shared_bf16, gated, weight_after_fc2))
+        tag += "_after_fc2" + ("_rowp" if prob_by_row else "")
+    return _load(tag, _unified_push_src(world, k, routed_bf16, shared, shared_bf16, gated, weight_after_fc2,
+                                        prob_by_row))
 
 
 def _engine_p2p(group) -> bool:
@@ -1024,7 +1026,8 @@ class _UnifiedExchange:
     def __init__(self, routed_partial, shared, my_rows, s, Tp, T, H, k, group, routed_bf16, block: int = 1024,
                  *, route_probabilities=None):
         self.routed_partial = routed_partial
-        self.route_probabilities = route_probabilities
+        # (tensor, by_row) from _owner_prob_operand, or None before FC2 weighting.
+        self.route_probabilities, self.prob_by_row = route_probabilities or (None, False)
         self.shared = shared  # SharedExpertPartial | None
         self.my_rows = my_rows
         self.s, self.Tp, self.T, self.H, self.k = s, Tp, T, H, k
@@ -1083,6 +1086,7 @@ class _UnifiedExchange:
             self.shared is not None and self.shared.partial.dtype == torch.bfloat16,
             gate is not None,
             self.route_probabilities is not None,
+            self.prob_by_row,
         )
         args = [*rpeers, self.my_rows]
         if self.route_probabilities is not None:
@@ -1198,7 +1202,7 @@ def _engine_eligible(routed, shared, group, T: int, k: int) -> tuple[bool, str]:
     rows = routed.rows
     if routed.weight_after_fc2:
         probabilities, indices = routed.routing.probs, routed.routing.indices
-        if (rows.dtype != torch.float32 or probabilities.dtype != torch.float32
+        if (rows.dtype not in (torch.float32, torch.bfloat16) or probabilities.dtype != torch.float32
                 or tuple(probabilities.shape) != (T, k) or tuple(indices.shape) != (T, k)
                 or not rows.is_contiguous() or routed.combine_rows is None
                 or routed.combine_rows.dtype != torch.int32 or tuple(routed.combine_rows.shape) != (T, k)
@@ -1207,7 +1211,8 @@ def _engine_eligible(routed, shared, group, T: int, k: int) -> tuple[bool, str]:
                 or routed.extra.device != rows.device
                 or probabilities.device != rows.device or indices.device != rows.device
                 or indices.dtype not in (torch.int32, torch.int64)):
-            return False, "After-FC2 owner requires FP32 routed rows/probabilities and colocated integer routes"
+            return False, ("After-FC2 owner requires FP32 or BF16 (single rounded leaf) routed rows, FP32 "
+                           "probabilities and colocated integer routes")
     if rows.ndim != 2 or rows.shape[0] != T * k or T <= 0:
         return False, f"routed rows {tuple(rows.shape)} are not [T*k={T * k}, H]"
     if rows.dtype not in (torch.float32, torch.bfloat16):
@@ -1255,10 +1260,12 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
     world = dist.get_world_size(group)
     rank = dist.get_rank(group)
     H = int(rows_p.shape[-1])
-    # Preserve the FP32 wire until the complete FC2 tree has been reduced.
+    # After FC2 the wire holds unweighted leaves; the owner applies the weight after the complete tree. A BF16
+    # partial is one rounded leaf (the FC2 compact root), so it crosses as BF16 losslessly; an FP32 partial
+    # keeps the FP32 wire (it may be a multi-leaf root).
     after_fc2 = routed.weight_after_fc2
-    routed_bf16 = not after_fc2 and (
-        rows_p.dtype == torch.bfloat16 or (rows_p.dtype == torch.float32 and _wire_bf16(rows_p, group)))
+    routed_bf16 = rows_p.dtype == torch.bfloat16 or (
+        not after_fc2 and rows_p.dtype == torch.float32 and _wire_bf16(rows_p, group))
     sdt = None if shared is None else shared.partial.dtype
     gated = shared is not None and shared.gate is not None
     key = (world, T, H, k, "bf16" if routed_bf16 else "fp32", None if sdt is None else str(sdt).split(".")[-1], gated, after_fc2)
@@ -1302,7 +1309,7 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
                 rows = _build_rows(routed.extra, T, k, routed.combine_rows)
                 my_rows, s, Tp = _engine_my_rows(rows, T, k, world, rank)
                 got = _UnifiedExchange(routed_c.rows, shared_c, my_rows, s, Tp, T, H, k, group, routed_bf16,
-                                       route_probabilities=_owner_route_probabilities(routed)).run()
+                                       route_probabilities=_owner_prob_operand(routed)).run()
             except Exception as exc:  # noqa: BLE001 -- the agreement below keeps every rank together
                 got = None
                 local_ok, why = False, f"candidate raised {exc!r}"
@@ -1353,7 +1360,7 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
     rows = _build_rows(routed.extra, T, k, routed.combine_rows)
     my_rows, s, Tp = _engine_my_rows(rows, T, k, world, rank)
     got = _UnifiedExchange(rows_p, shared, my_rows, s, Tp, T, H, k, group, routed_bf16,
-                           route_probabilities=_owner_route_probabilities(routed)).run()
+                           route_probabilities=_owner_prob_operand(routed)).run()
     _ENGINE_COUNTS["served"] += 1
     n = _ENGINE_COUNTS["served"]
     if n <= 2 or n % 4096 == 0:
@@ -1365,6 +1372,21 @@ def _engine_owner_dispatch(routed, shared, group, eager_fn) -> torch.Tensor:
             flush=True,
         )
     return got
+
+
+def _owner_prob_operand(routed):
+    """``(probabilities, by_row)`` for the owner kernel's after-FC2 weight, or None.
+
+    ``by_row``: the expert path's per-permuted-row probabilities (``ExpertOutputs.permuted_probs``, a select of
+    ``routing.probs`` in the rows' own order), read at the combine row the owner already holds -- the same FP32
+    value as the ascending-expert ``[T,K]`` gather, without the argsort/gather launches."""
+    if not routed.weight_after_fc2:
+        return None
+    pp = getattr(routed, "permuted_probs", None)
+    if (isinstance(pp, torch.Tensor) and pp.dtype == torch.float32 and pp.is_contiguous()
+            and pp.numel() == routed.rows.shape[0] and pp.device == routed.rows.device):
+        return pp, True
+    return _owner_route_probabilities(routed), False
 
 
 def _owner_route_probabilities(routed):

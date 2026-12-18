@@ -3,9 +3,12 @@
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.norms.norms_sm100 import ops
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="SM100 CUDA required")
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+SM100 = live_device_arch() == "sm100"
+sm100 = pytest.mark.skipif(not SM100, reason="SM100 CUDA required")
 
 
 def equal(x, y):
@@ -67,9 +70,12 @@ def check(rows, sizes, packed, active=(True, True)):
     ],
 )
 def test_all_values_and_both_vjps(rows, sizes, packed):
+    if rows and not SM100:
+        pytest.skip("SM100 CUDA required")      # an empty input launches nothing and runs on any GPU
     check(rows, sizes, packed)
 
 
+@sm100
 @pytest.mark.parametrize("active", [(True, False), (False, True)])
 def test_unused_output_has_no_gradient(active):
     check(11, (1536, 512), True, active)
@@ -80,6 +86,7 @@ if __name__ == "__main__":
     print("Synchronized G1 1536/512 pitched pair forward, two dX and two dWeight matched")
 
 
+@sm100
 def test_packed_producer_adjoint_and_live_captured_weights():
     w0, w1 = 1536, 512
     args = dict(device="cuda", dtype=torch.bfloat16)

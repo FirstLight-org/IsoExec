@@ -52,12 +52,6 @@ IMPLS: tuple[ImplSpec, ...] = (
     ImplSpec(op="collectives.row_parallel", impl_id="policy_segtree_rs", version=1, supported_archs=_ARCHS,
              inputs={"tp": ANY, "leaves": ANY, "leaf_dtype": OneOf("fp32"), "schedule_digest": ANY},
              twin_class="collectives.row_parallel.policy_segtree"),
-    # SM90 keeps main's recipe (``tp_tree.SM90_RECIPE``) until the policy recipe is checked on an H100: G leaves of
-    # the placement's leaf dtype, the balanced FP32 tree, one rounding at the root.
-    ImplSpec(op="collectives.row_parallel", impl_id="pik_tree", version=1, supported_archs=frozenset({"sm90"}),
-             inputs=dict(_TREE_INPUTS), twin_class="collectives.row_parallel.pik_tree"),
-    ImplSpec(op="collectives.row_parallel", impl_id="pik_tree_rs", version=1, supported_archs=frozenset({"sm90"}),
-             inputs=dict(_TREE_INPUTS), twin_class="collectives.row_parallel.pik_tree"),
     # Trainer tensor-parallel byte movements.
     ImplSpec(
         op="collectives.tp_copy",

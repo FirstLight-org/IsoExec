@@ -210,13 +210,11 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         self.module = self._build_megatron_module()
         # This process computes the trainer forward: record the attention schedule it bound, for the comparison
         # with the engine workers at every weight sync (schedule.py).
-        from isoexec.ops._dispatch import current_arch
-
         from .full_distribution import run_root
         from .schedule import record_trainer_schedule
 
-        if current_arch() != "sm90":    # SM90 keeps main's weight sync: no schedule records
-            record_trainer_schedule(run_root(), torch.distributed.get_rank())
+        record_trainer_schedule(run_root(), torch.distributed.get_rank())
+        self._warm_owner_extensions()
         from isoexec.core.local_memory import stack_limit
 
         # The per-thread stack limit at model build; offload lowers it back (runtimes/megatron/residency).
@@ -234,6 +232,17 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         # As verl's MegatronEngine.initialize: offload per the native config before the engine starts.
         self.to(device="cpu", model=self._is_offload_param, optimizer=self._is_offload_optimizer,
                 grad=self._is_offload_param)
+
+    def _warm_owner_extensions(self):
+        """Load the pik owner extensions at model build, not inside the first old_log_prob / update forward."""
+        from megatron.core import parallel_state
+
+        if not torch.cuda.is_available() or parallel_state.get_tensor_model_parallel_world_size() <= 1:
+            return
+        from isoexec.ops.collectives.pik import owner
+
+        if owner.enabled():
+            owner.warm_extensions()
 
     def save_checkpoint(self, *args, **kwargs):
         raise NotImplementedError("IsoExec verl engine does not support native checkpoint save")

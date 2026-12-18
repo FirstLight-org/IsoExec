@@ -1,5 +1,6 @@
 """Real Tinker conversion/dispatch order, with GPU work replaced at its boundary."""
 
+import asyncio
 from types import SimpleNamespace as NS
 from typing import Any, cast
 
@@ -449,9 +450,8 @@ def test_response_failure_after_backward_prevents_duplicate_accumulation(monkeyp
     assert events.count("backward") == 1 and "optimizer" not in events
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("top_p,top_k,stops", [(1.0, -1, None), (0.9, 5, ["END"])])
-async def test_full_sampling_keeps_rows_server_side_and_returns_native_tinker_output(monkeypatch, top_p, top_k, stops):
+def test_full_sampling_keeps_rows_server_side_and_returns_native_tinker_output(monkeypatch, top_p, top_k, stops):
     obj, _ = backend(monkeypatch)
     obj._isoexec_state.clear_rows()
     seen = []
@@ -470,7 +470,7 @@ async def test_full_sampling_keeps_rows_server_side_and_returns_native_tinker_ou
         num_samples=1, checkpoint_id="w0", prompt_logprobs=False,
     )
     batch = prepare_sample_batch({"sample": ("policy", request)})
-    result = await obj.sample_batch_async(batch)
+    result = asyncio.run(obj.sample_batch_async(batch))
     assert isinstance(result["sample"], types.SampleOutput)
     assert result["sample"].sequences[0].tokens == [3, 4]
     assert "full_logprobs" not in result["sample"].model_dump_json()

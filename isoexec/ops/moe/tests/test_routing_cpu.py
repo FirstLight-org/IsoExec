@@ -90,3 +90,48 @@ def test_route_composition_and_an_unregistered_routing_refuses():
         assert "Mlp.routing" in str(exc)
     else:
         raise AssertionError("an unimplemented routing refuses")
+
+
+def test_route_score_bf16_a_function_is_torch_mm_on_the_widened_operand(monkeypatch):
+    """``route_score_fp32`` hands a provider that declares ``_isoexec_fp32_bf16_a`` the BF16 hidden state through
+    one autograd Function. Its forward is the provider's; its backward must be the one autograd derives for
+    ``torch.mm(x.float(), w.t())``: the same dx (BF16) and dw (FP32) bits. Without the declaration (and for any
+    operand the provider cannot take: here a CPU tensor) the score is that ``torch.mm``."""
+    from isoexec.ops.mm import mm_batch_invariant as V
+    from isoexec.ops.moe import eager
+
+    seen = []
+
+    def provider(a, b, bias=None):
+        seen.append((a.dtype, b.dtype, tuple(b.shape)))
+        return torch.mm(a.to(torch.float32), b)
+
+    provider._isoexec_fp32_bf16_a = True
+    monkeypatch.setattr(V, "matmul_persistent", provider)
+    g = torch.Generator().manual_seed(3)
+    for M in (1, 5, 33):
+        x0 = torch.randn(M, 64, generator=g).bfloat16()
+        w0 = torch.randn(24, 64, generator=g)
+        cot = torch.randn(M, 24, generator=g)
+        got = []
+        for f in (lambda x, w: eager._RouteScoreBF16A.apply(x, w), lambda x, w: torch.mm(x.to(torch.float32), w.t())):
+            x, w = x0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+            y = f(x, w)
+            dx, dw = torch.autograd.grad(y, [x, w], cot)
+            got.append((y.detach(), dx, dw))
+        for a, b in zip(*got):
+            assert a.dtype == b.dtype and a.shape == b.shape
+            assert torch.equal(a.view(torch.int16 if a.dtype == torch.bfloat16 else torch.int32),
+                               b.view(torch.int16 if b.dtype == torch.bfloat16 else torch.int32)), M
+        assert got[0][1].dtype == torch.bfloat16 and got[0][2].dtype == torch.float32
+        with torch.no_grad():  # one input needing grad, and none
+            y = eager._RouteScoreBF16A.apply(x0, w0)
+        assert not y.requires_grad and torch.equal(y, got[1][0])
+        x = x0.clone().requires_grad_(True)
+        (dx,) = torch.autograd.grad(eager._RouteScoreBF16A.apply(x, w0), [x], cot)
+        assert torch.equal(dx.view(torch.int16), got[1][1].view(torch.int16))
+    assert seen and all(s == (torch.bfloat16, torch.float32, (64, 24)) for s in seen)
+    # a CPU operand never takes the BF16-A path (the declaration is about the provider's CUDA kernels)
+    seen.clear()
+    y = eager.route_score_fp32(x0, w0)
+    assert not seen and torch.equal(y, torch.mm(x0.to(torch.float32), w0.t()))

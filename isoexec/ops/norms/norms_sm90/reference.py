@@ -1,4 +1,7 @@
-"""Executable statement of norms_sm90 recipe v1, independent of the CUDA kernels.
+"""Executable statement of norms recipe v1, independent of the CUDA kernels.
+
+On SM90 recipe v1 is the gated out-norm's; RMSNorm and add + RMSNorm run recipe v2 (``reference_v2.py``), which
+differs only in the lane count. norms_sm100 states its recipe v1 with these functions.
 
 The kernels must reproduce THIS, bit for bit, for every batch size, composition, padding, phase and
 execution plan (``tests/test_sm90.py::test_matches_the_declared_recipe``). It is written with torch

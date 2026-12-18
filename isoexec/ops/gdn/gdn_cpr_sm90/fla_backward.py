@@ -68,7 +68,8 @@ class _ReverseScanSpec:
 
     @property
     def recipe(self) -> str:
-        return f"fla_scalar_reverse_bt{self.chunk_size}_w{self.num_warps}_s{self.num_stages}_v1"
+        # v2: rows with no nonzero addend at or after them in their chunk are exactly zero (reverse_cumsum)
+        return f"fla_scalar_reverse_bt{self.chunk_size}_w{self.num_warps}_s{self.num_stages}_v2"
 
     def launch(self) -> dict[str, Any]:
         return {"BT": self.chunk_size, "REVERSE": self.reverse, "HEAD_FIRST": self.head_first,
@@ -113,8 +114,8 @@ def _reverse_kernel(function: Any) -> Any:
 
 def reverse_cumsum_identity() -> dict[str, Any]:
     """The backend's local numerical recipe, independent of timing-based caches."""
-    return {"recipe": _REVERSE_SPEC.recipe, "kernel": "chunk_local_cumsum_scalar_kernel",
-            **vars(_REVERSE_SPEC)}
+    return {"recipe": _REVERSE_SPEC.recipe, "kernel": "exact_reverse_scan_kernel",
+            "reference_kernel": "chunk_local_cumsum_scalar_kernel", **vars(_REVERSE_SPEC)}
 
 
 def _compiled_reverse(compiled: Any) -> dict[str, Any]:
@@ -170,14 +171,26 @@ def load() -> SimpleNamespace:
     return ns
 
 
-def reverse_cumsum(ns: SimpleNamespace, gradient: torch.Tensor,
-                   cu: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
-    """Run only CPR's packed FP32 scalar reverse scan with one native recipe.
+def _launch_scan(ns: SimpleNamespace, kernel: Any, addends: torch.Tensor, chunks: torch.Tensor,
+                 **operands: Any) -> torch.Tensor:
+    """One launch of a chunk-local scalar reverse scan with the native recipe; no global tuning cache is modified."""
+    # FLA's input_guard selects the input's device before launching. Preserve
+    # that ownership when bypassing only its timing-based autotuner.
+    with torch.cuda.device(addends.device):
+        output = torch.empty_like(addends)
+        compiled = kernel[(len(chunks), addends.shape[2])](
+            s=addends, o=output, chunk_indices=chunks, T=addends.shape[1], H=addends.shape[2], **operands)
+        ns.reverse_cumsum_compiled = _compiled_reverse(compiled)
+    return output
 
-    This scan participates in the gate gradient's reduction order. Selecting
-    its warp count by timing changes da bits; forward and other FLA callers
-    retain their own kernels/configs. No global tuning cache is modified.
-    """
+
+def _reverse_scan(ns: SimpleNamespace, addends: torch.Tensor, cu: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+    """FLA's own scan: one launch of the vendored ``chunk_local_cumsum_scalar_kernel``."""
+    return _launch_scan(ns, ns.reverse_cumsum_kernel, addends, chunks, scale=None, cu_seqlens=cu, B=1,
+                        **_REVERSE_SPEC.launch())
+
+
+def _require_packed_scan(gradient: torch.Tensor, cu: torch.Tensor, chunks: torch.Tensor) -> None:
     if (gradient.device.type != "cuda" or gradient.dtype != torch.float32
             or gradient.ndim != 3 or gradient.shape[0] != 1 or not gradient.is_contiguous()
             or gradient.shape[1] < 1 or gradient.shape[2] < 1
@@ -186,15 +199,44 @@ def reverse_cumsum(ns: SimpleNamespace, gradient: torch.Tensor,
             or chunks.dtype != torch.int64 or chunks.ndim != 2 or chunks.shape[1] != 2
             or chunks.shape[0] < 1 or not chunks.is_contiguous()):
         raise ValueError("CPR reverse cumsum requires contiguous CUDA FP32[1,T,H] and same-device int64 packed offsets/chunk pairs")
-    # FLA's input_guard selects the input's device before launching. Preserve
-    # that ownership when bypassing only its timing-based autotuner.
-    with torch.cuda.device(gradient.device):
-        output = torch.empty_like(gradient)
-        compiled = ns.reverse_cumsum_kernel[(len(chunks), gradient.shape[2])](
-            s=gradient, o=output, scale=None, cu_seqlens=cu, chunk_indices=chunks,
-            T=gradient.shape[1], B=1, H=gradient.shape[2], **_REVERSE_SPEC.launch())
-        ns.reverse_cumsum_compiled = _compiled_reverse(compiled)
-    return output
+
+
+def reverse_cumsum_fla(ns: SimpleNamespace, gradient: torch.Tensor,
+                       cu: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+    """The recipe :func:`reverse_cumsum` implements, written as two launches of FLA's own kernel: the scan of the
+    addends, then the scan of their 0/1 mask (the number of nonzero addends at or after each row of its chunk:
+    at most ``chunk_size``, exact in fp32 in any order); rows whose count is zero are exactly zero. The trainer
+    does not run this; ``tests/test_backward_gpu.py`` holds :func:`reverse_cumsum` equal to it bit for bit."""
+    _require_packed_scan(gradient, cu, chunks)
+    live = _reverse_scan(ns, gradient.ne(0).to(torch.float32), cu, chunks)
+    return _reverse_scan(ns, gradient, cu, chunks).masked_fill_(live == 0, 0.0)
+
+
+def reverse_cumsum(ns: SimpleNamespace, gradient: torch.Tensor,
+                   cu: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+    """Run only CPR's packed FP32 scalar reverse scan with one native recipe.
+
+    This scan participates in the gate gradient's reduction order. Selecting
+    its warp count by timing changes da bits; forward and other FLA callers
+    retain their own kernels/configs. No global tuning cache is modified.
+
+    A row with no nonzero addend at or after it in its chunk comes back exactly zero. FLA's kernel computes the
+    reverse scan as ``sum(s) - cumsum(s) + s``, two summation orders of the same numbers: on such a row the exact
+    answer is 0 and the kernel's is their rounding residue (~1e-7 of the chunk's sum). Those are the rows causally
+    after every row that carries a cotangent -- the trailing padding rows of a padded packed sequence (TP / CP
+    host padding) -- and a nonzero gate gradient there hands the layer below a cotangent on rows that have none,
+    which then reaches real rows through that layer's convolution taps and last chunk: a padded sequence's input
+    gradients would no longer be the unpadded sequence's bits.
+
+    One launch: ``reverse_scan.exact_reverse_scan_kernel`` is FLA's scan statement for statement under the same
+    launch recipe, plus the in-kernel count of nonzero addends at or after each row (exact in fp32) that selects
+    the zeros. Every other row has the bits of FLA's kernel (:func:`reverse_cumsum_fla`, the two-launch form).
+    """
+    _require_packed_scan(gradient, cu, chunks)
+    from isoexec.ops.gdn.gdn_cpr_sm90.reverse_scan import exact_reverse_scan_kernel
+
+    return _launch_scan(ns, exact_reverse_scan_kernel, gradient, chunks, cu_seqlens=cu, BT=_REVERSE_SPEC.chunk_size,
+                        **_REVERSE_SPEC.geometry())
 
 
 def _tiling(ns, arch_levels, device: torch.device) -> int:

@@ -128,11 +128,8 @@ def register() -> None:
     from ...core.local_memory import install_autotune_guard
 
     install_autotune_guard()
-    from ...core.sm90_main import sm90_device
-
     # Before the allocator default below: refuses expandable segments + NCCL graph registration set explicitly.
-    # SM90 keeps main's engine defaults (NCCL's own graph registration).
-    registration_receipt = {} if sm90_device() else resolve_nccl_graph_registration()
+    registration_receipt = resolve_nccl_graph_registration()
     # Engine memory defaults; an explicit user setting wins.
     # Note (Alexander): expandable segments on. Fixed-size allocator segments fragmented ~5 GiB/GPU
     # outside vLLM's gpu_memory_utilization budget (35B DAPO). No numerics or measurable perf change.
@@ -152,6 +149,11 @@ def register() -> None:
     from ...ops.moe import set_buffer_allocator
 
     cast(Callable[[Any], None], set_buffer_allocator)(alloc_sleepable)
+    # load-time temporaries go back to the driver when their block exits, also in sleep mode
+    from ...core.scratch import set_scratch_scope
+    from .weights_sleep import weights_subpool
+
+    set_scratch_scope(weights_subpool)
 
     # vLLM re-pins NCCL_MIN/MAX_NCHANNELS=1 inside each worker before its communicator exists.
     # Default ON where Placement owns the row-parallel reduce (ISOEXEC_PIK=1);
@@ -168,8 +170,7 @@ def register() -> None:
     neutralize_vllm_nccl_channel_pin()
     # PP stages of models with packed per-layer KV specs (vLLM 0.33 lists other stages' tensors); a no-op for
     # every config without such tensors.
-    if not sm90_device():    # SM90 keeps main's engine stack
-        patch_vllm_pp_kv_cache_tensors()
+    patch_vllm_pp_kv_cache_tensors()
 
     from .registration import register_plugin
 

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import sys
 
+import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.mlp.eager import silu_mul_megatron
 from isoexec.ops.mlp.mlp_sm100.ops import silu_mul_fused
 
@@ -107,12 +109,15 @@ def run() -> bool:
     return ok
 
 
+@pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
+def test_fused_silu_mul_equals_the_eager_program():
+    assert run()
+
+
 def main() -> int:
     if not torch.cuda.is_available():
         print("RESULT: SKIP (no CUDA)")
         return 0
-    from isoexec.core.arch import live_device_arch
-
     arch = live_device_arch()
     if arch != "sm100":
         print(f"RESULT: SKIP (live arch is {arch!r}, not sm100)")

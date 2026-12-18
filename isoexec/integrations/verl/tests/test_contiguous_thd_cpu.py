@@ -13,6 +13,8 @@ import torch
 
 from isoexec.integrations.verl.thd import contiguous_thd
 
+pytestmark = pytest.mark.usefixtures("verl")
+
 
 def _verl_thd_util():
     """verl's Megatron ``models/util.py`` loaded on its own: the package ``__init__`` applies a Megatron patch

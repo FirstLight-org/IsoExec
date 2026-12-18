@@ -34,7 +34,8 @@ import torch
 MODEL = os.environ.get("ISOEXEC_TEST_GDN_MODEL_PATH", "")
 
 pytestmark = [
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU"),
+    # (``is_available`` would make CUDA unusable in the workers that vLLM forks from the child process below)
+    pytest.mark.skipif(torch.cuda.device_count() == 0, reason="requires a GPU"),
     pytest.mark.skipif(not (Path(MODEL) / "config.json").is_file(),
                        reason="set ISOEXEC_TEST_GDN_MODEL_PATH to a Qwen3.5/3.6 GDN checkpoint"),
 ]
@@ -266,30 +267,30 @@ def test_v2_preemption_resumes_with_the_reference_bits():
 
 
 # Async scheduling (step N+1 prepared on the host while step N runs): the private pool's driver reads only the
-# scheduler's host output, and every pool mutation is stream-ordered after step N, so the bits are V1's.
+# scheduler's host output, and every pool mutation is stream-ordered after step N, so the bits are the eager run's.
 ASYNC = {**V2, "async": True}
 
 
-def test_v2_async_scheduling_equals_v1():
+def test_v2_async_scheduling_equals_eager():
     got = _run({**ASYNC, "chunked": True, "max_num_batched_tokens": 512})
     assert got["async"], "the engine declined async scheduling"
-    _same(_reference(), got["repeats"][0], "V2 chunked + async scheduling vs V1")
+    _same(_reference(), got["repeats"][0], "V2 chunked + async scheduling vs eager")
 
 
 def test_v2_async_preemption_resumes_with_the_reference_bits():
     got = _run({**ASYNC, "chunked": True, "max_num_batched_tokens": 1024, "kv_gib": 0.25})
     assert got["async"] and got["preempted"] > 0
-    _same(_reference(), got["repeats"][0], "V2 + async under preemption vs V1")
+    _same(_reference(), got["repeats"][0], "V2 + async under preemption vs eager")
 
 
 def test_v2_async_lifecycle_aborts_keep_the_pool_exact():
     case = {**ASYNC, "chunked": True, "max_num_batched_tokens": 2048, "max_num_seqs": 256, "requests": 384}
     got = _run(case)
     assert got["async"]
-    ref = _run({**V1, "max_num_seqs": 64, "requests": 384, "aborts": False})
+    ref = _run({**EAGER, "max_num_seqs": 64, "requests": 384, "aborts": False})
     assert got["aborted"] and len(got["done"]) + len(got["aborted"]) == 2 * 384
     for rid, row in got["done"].items():
-        assert row == ref["done"][rid], f"{rid}: differs from the V1 run"
+        assert row == ref["done"][rid], f"{rid}: differs from the eager run"
 
 
 if __name__ == "__main__":

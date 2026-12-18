@@ -29,6 +29,9 @@ max_segments the most partial results the kernel holds for one output, p the wor
 of one output. A reducer without them (min_segment absent) gets G = 1: one segment per shard. So does a
 deployment that declares no target batch (p absent): it is scheduled for throughput, where the outputs of a
 batch already fill the device.
+
+Some reducers' specifications are stated at the end of this module (``NORMS_SM90``); the kernels running them
+take their schedule from those entries.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -78,6 +81,17 @@ def selected() -> Segments:                             # rule 2
     return Segments(1, None, "chain")
 
 
+def segment_lanes(s: int, b: int, accumulators: Optional[int] = None) -> int:
+    """L that a segment of s positions runs on a reducer whose lanes must be equal: the largest power of two
+    up to ``lanes(accumulators)`` that divides the segment's s / b exact blocks."""
+    if s < 1 or b < 1 or s % b:
+        raise ValueError(f"s = {s} is not whole blocks of {b}")
+    cap, ell = lanes(accumulators), 1
+    while ell * 2 <= cap and (s // b) % (ell * 2) == 0:
+        ell *= 2
+    return ell
+
+
 def reduce(n: int, b: int = 1, min_segment: Optional[int] = None, p: Optional[int] = None,
            max_segments: Optional[int] = None) -> Segments:      # rule 3
     if n < 1 or b < 1:
@@ -90,3 +104,24 @@ def reduce(n: int, b: int = 1, min_segment: Optional[int] = None, p: Optional[in
             G = min(p, n // min_segment)
             G = pow2floor(max(1, G if max_segments is None else min(G, max_segments)))
     return Segments(b * -(-n // (b * G)), G, "tree")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Reducer specifications stated by the policy (the hardware specification of a reducer on one GPU generation).
+# The kernels that run these reducers take their schedule from here; their packages' tests check bound == policy.
+# ---------------------------------------------------------------------------------------------------------------
+
+#: SM90 norms: the per-row sum of squares over the (unsharded) hidden axis. Rule 3 with no min_segment gives one
+#: segment per row (G = 1, S = width); a leaf is one 16-byte bf16 load (b = 8). The lanes are
+#: ``segment_lanes(S, 8, accumulators)``, each lane a chain from +0 over its blocks in ascending order (columns
+#: k*8L + 8l + j), the lanes merged by a butterfly (strides L/2 .. 1).
+#:   rms    RMSNorm and the fused add + RMSNorm (norms_sm90 recipe v2): 128 accumulators -- four warps, or four
+#:          chains of one thread, per row -- so L = 128 at width % 1024 == 0 (Qwen3.5 hidden 2048 and 5120).
+#:          Measured on H100 against 32 (recipe v1): faster at every production row (decode 5120 x 80
+#:          2.72 -> 2.34 us, add+rms 2048 x 160 2.34 -> 2.12 us; bandwidth rows equal or better).
+#:   gated  the GatedDeltaNet gated out-norm (recipe v1): 32 accumulators. Its width is the 128-wide value head,
+#:          where every cap >= 16 gives the same 16 lanes.
+NORMS_SM90 = {
+    "rms": {"block": 8, "min_segment": None, "max_segments": None, "occupancy": None, "accumulators": 128},
+    "gated": {"block": 8, "min_segment": None, "max_segments": None, "occupancy": None, "accumulators": 32},
+}

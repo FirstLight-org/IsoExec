@@ -47,8 +47,7 @@ def test_neither_location(monkeypatch):
 
 
 @pytest.mark.parametrize("key", sorted(_compat.MODULES))
-def test_every_key_resolves_in_installed_verl(key):
-    pytest.importorskip("verl")
+def test_every_key_resolves_in_installed_verl(verl, key):
     if key.startswith(("megatron", "mcore")):
         pytest.importorskip("megatron.core")
     if key.startswith(("vllm", "bucketed")):

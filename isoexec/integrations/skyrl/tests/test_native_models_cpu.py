@@ -35,7 +35,7 @@ def framework(monkeypatch):
     # SkyRL's real configuration helpers (get_config_as_dict, init_megatron_optim_config) build the
     # DDP and optimizer configurations; only the device-bound collaborators below are CPU stand-ins.
     integration = importlib.import_module("isoexec.integrations.skyrl.megatron")
-    installs, transports = [], []
+    installs, transports, warms = [], [], []
 
     def install(path, *, source, raw_config, deterministic_attention_backward):
         installs.append((path, source, raw_config, deterministic_attention_backward))
@@ -46,6 +46,7 @@ def framework(monkeypatch):
         return "nccl"
 
     monkeypatch.setattr(trainer_installs, "install_trainer_kernels", install)
+    monkeypatch.setattr(integration, "warm_entropy", lambda vocab_size, tp_size: warms.append((vocab_size, tp_size)))
     monkeypatch.setattr(pik_tp_invariant, "select_trainer_transport", select_transport)
     group = torch.distributed.ProcessGroup(0, 1)
     groups = SimpleNamespace(tp=group, pp=group)
@@ -83,7 +84,7 @@ def framework(monkeypatch):
     monkeypatch.setattr(distributed, "DistributedDataParallel", DDP)
     monkeypatch.setattr(optimizer, "get_megatron_optimizer", optimizer_for)
     return SimpleNamespace(integration=integration, model=model, groups=groups, bounds=bounds,
-                           installs=installs, transports=transports)
+                           installs=installs, transports=transports, warms=warms)
 
 
 def test_tp2_provider_keeps_current_parameters_in_ddp_and_optimizer(framework, worker, monkeypatch):
@@ -237,6 +238,8 @@ def test_policy_and_reference_use_loaded_native_parameters(framework, worker, ro
     ]
     assert worker.source.build_config(framework.installs[0][2]).to_dict() == model.hf_config.to_dict()
     assert framework.transports == ["TRAINER"]
+    # SkyRL's entropy compiles before the trainer's seal point, for the training model only.
+    assert framework.warms == ([(model.hf_config.get_text_config().vocab_size, 1)] if training else [])
     if training:
         optimizer = worker._isoexec_optimizer
         assert optimizer.model_chunks == modules and optimizer.pg_collection is framework.groups

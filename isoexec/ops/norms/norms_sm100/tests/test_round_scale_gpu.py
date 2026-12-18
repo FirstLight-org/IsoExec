@@ -5,9 +5,10 @@ from pathlib import Path
 import pytest
 import torch
 
+from isoexec.core.arch import live_device_arch
 from isoexec.ops.norms.norms_sm100 import ops
 
-needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+needs_gpu = pytest.mark.skipif(live_device_arch() != "sm100", reason="needs an SM100 GPU")
 WIDTHS = (512, 1536, 2048, 4096, 5120, 7168)
 
 

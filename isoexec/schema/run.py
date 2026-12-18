@@ -72,15 +72,18 @@ class Placement:
                 f"tp.size={self.tp.size}): sequence parallelism shards the residual stream over the TP group, "
                 "not an independent rank axis"
             )
-        want_etp = self.tp.size if self.ep.size == 1 else 1
-        if self.etp.size != want_etp:
+        if self.ep.size == 1 and self.etp.size != self.tp.size:
             raise ValueError(
-                f"Placement.etp.size={self.etp.size} but ep.size={self.ep.size} and tp.size={self.tp.size} "
-                f"require etp.size={want_etp}: at EP=1 every rank tensor-shards every expert over the TP "
-                "group; at EP>1 the expert-MODEL and expert-TENSOR grids together are a 2-D grid Placement "
-                "carries no handle for"
+                f"Placement.etp.size={self.etp.size} but ep.size=1 and tp.size={self.tp.size} require "
+                f"etp.size={self.tp.size}: at EP=1 every rank tensor-shards every expert over the TP group"
             )
-        if self.etp.size == self.tp.size and self.etp.size > 1:
+        if self.ep.size > 1 and self.etp.size > 1 and self.etp.group is None:
+            raise ValueError(
+                f"Placement.etp.size={self.etp.size} at ep.size={self.ep.size} needs the live expert-tensor group "
+                "(Megatron's expt_tp): an expert's owner is that group, which gathers its routes and finishes the "
+                "fc2 tree over it"
+            )
+        if self.ep.size == 1 and self.etp.size > 1:
             if self.etp.rank != self.tp.rank or self.etp.group is not self.tp.group:
                 raise ValueError(
                     f"Placement.etp is the TP axis at etp.size == tp.size == {self.tp.size}, but carries "
