@@ -13,5 +13,6 @@ using stream_t = cudaStream_t;
 #define FLASH_MLA_GM
 
 enum class ModelType {
-    V41         // DeepSeek V4.1 fp8 token: 512 e4m3 + 16 ue8m0 (block 32), 528 B (IsoExec: upstream's V41_FP4 removed)
+    V41,        // DeepSeek V4.1 fp8 token: 512 e4m3 + 16 ue8m0 (block 32), 528 B
+    V41_FP4     // DeepSeek V4.1 (d_qk=512, fp4 e2m1, tile_size=16, e4m3 scales), 288 B
 };

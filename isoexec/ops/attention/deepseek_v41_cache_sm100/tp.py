@@ -133,11 +133,11 @@ def _lockstep(gens, order):
             pending[r] = [x.clone() for x in reduced] if t > 1 else reduced    # consumers mask in place
 
 
-def attention_full_tp(shards, x, cfg, index, states, *, linear_fn, dequant_fn, recipe=None, order=None):
-    """Single-process simulation of TP = len(shards); returns the reduced layer output."""
+def attention_full_tp(shards, x, cfg, index, states, *, linear_fn, dequant_fn, recipe=None, order=None, lowbit=False):
+    """Single-process simulation of TP = len(shards); returns the reduced layer output (``lowbit``: low-bit recipe)."""
     t = len(shards)
     gens = [ops.attention_full_gen(s, x, cfg, index, states[r], linear_fn=linear_fn, dequant_fn=dequant_fn,
-                                   recipe=recipe, tp=t) for r, s in enumerate(shards)]
+                                   recipe=recipe, tp=t, lowbit=lowbit) for r, s in enumerate(shards)]
     outs = _lockstep(gens, list(range(t)) if order is None else order)
     return tree_combine(outs)
 

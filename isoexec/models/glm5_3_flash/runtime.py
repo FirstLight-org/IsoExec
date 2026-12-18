@@ -42,9 +42,9 @@ import isoexec.nn as inn
 from isoexec.compiler.capture.component_capture import register_capture_component
 from isoexec.nn.component import Component, PlacementError
 from isoexec.schema import Placement, ShardAxis, TensorPlanMetadata, col, replicated, row
+from isoexec.schema.token_layout import TokenLayoutContract, TokenLayoutEffect
 
 from . import config as gcfg
-from . import profile
 from .config import LAYER_KDA, GlmConfigError
 
 MODEL_TYPE = "glm5_next"
@@ -390,7 +390,7 @@ class _Member:
 def admit_placement(geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, placement: Placement, site: str) -> None:
     """Refuse, by name, a placement this package's runtime hosting does not execute: the deployment's own admission,
     the runtime's degrees against the ones the deployment declares for THIS side, and what the hosted bodies do not
-    serve (pipeline, context and sequence parallelism)."""
+    serve (pipeline and context parallelism; sequence parallelism the deployment does not declare for this side)."""
     gcfg.admit(geom, deployment)
     declared = deployment.side(placement.side)
     got = {"tp": placement.tp.size, "ep": placement.ep.size, "dp": placement.dp.size}
@@ -399,9 +399,14 @@ def admit_placement(geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, placeme
             raise GlmConfigError("GLM_DEPLOYMENT_PLACEMENT",
                                  f"{site}: the runtime places the {placement.side} at {axis} = {size}, the deployment "
                                  f"{deployment.name!r} declares {placement.side} {axis} = {getattr(declared, axis)}")
-    if placement.pp.size > 1 or placement.cp.size > 1 or placement.sp:
-        raise GlmConfigError("GLM_RUNTIME_PP_CP", f"{site}: pp = {placement.pp.size}, cp = {placement.cp.size}, "
-                             f"sp = {placement.sp}: pipeline, context and sequence parallelism are not admitted")
+    if placement.pp.size > 1 or placement.cp.size > 1:
+        raise GlmConfigError("GLM_RUNTIME_PP_CP", f"{site}: pp = {placement.pp.size}, cp = {placement.cp.size}: "
+                             f"pipeline and context parallelism are not admitted")
+    if placement.sp != declared.sequence_parallel:
+        raise GlmConfigError("GLM_DEPLOYMENT_PLACEMENT",
+                             f"{site}: the runtime places the {placement.side} with sp = {placement.sp}, the "
+                             f"deployment {deployment.name!r} declares {placement.side} sequence_parallel = "
+                             f"{declared.sequence_parallel}")
 
 
 def packed_rows(seq, tokens: int, device):
@@ -424,6 +429,8 @@ def packed_rows(seq, tokens: int, device):
 class GlmEmbed(_Member, Component):
     """``input_ids [T]`` -> the residual streams bf16 ``[T, hc_mult, hidden]`` (``layers.embed``)."""
 
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.EMBEDDING)
+
     def __init__(self, geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, *, device="meta") -> None:
         super().__init__()
         self.geom, self.deployment = geom, deployment
@@ -444,10 +451,7 @@ class GlmEmbed(_Member, Component):
         from .layers import embed
 
         ids = input_ids.reshape(-1).to(self.weight.device)
-        if not profile.ON:
-            return embed(self.weight, ids, self.geom.hc_mult)
-        with profile.scope(self.placement, None, "embedding"):
-            return embed(self.weight, ids, self.geom.hc_mult)
+        return embed(self.weight, ids, self.geom.hc_mult)
 
     def abstract_output(self, input_ids, seq=None):
         g = self.geom
@@ -460,6 +464,10 @@ class GlmLayer(_Member, Component):
     prefill chunks and decode tokens against per-request state (``engine.LayerState``)."""
 
     PLACEMENT_BOUND = True
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.DECODER)
+    #: row-wise tensors whose gradient is a per-chunk partial under SP
+    SEQUENCE_PARTIAL = ("hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
+                        "input_layernorm.weight", "post_attention_layernorm.weight")
     #: ``narrow_held`` is called before allocation at EVERY EP degree (``runtimes/vllm/_binding.narrow_held_experts``):
     #: besides the experts other EP ranks own it drops what a side does not hold at all (an engine's FP8 masters)
     NARROW_ALWAYS = True
@@ -503,6 +511,13 @@ class GlmLayer(_Member, Component):
                 "kda_head_dim": g.linear_head_dim, "index_topk": g.index_topk, "index_kpool": g.index_kpool,
                 "latent_cache": d.latent_cache, "pooled_keys": d.pooled_keys, "projection": d.projection,
                 "routed_scale": g.routed_scaling_factor, "swiglu_limit": g.swiglu_limit}
+
+    def sequence_partial_parameters(self) -> tuple[str, ...]:
+        return self.SEQUENCE_PARTIAL
+
+    def sequence_parallel(self) -> bool:
+        p = self.placement
+        return p is not None and p.side == "trainer" and p.sp and p.tp.size > 1
 
     # ---- placement
     def narrow_held(self, placement: Placement, *, site: str) -> int:
@@ -570,7 +585,8 @@ class GlmLayer(_Member, Component):
             dep = replace(self.deployment, trainer=trainer)
             prebuilt_sweep.warm_trainer(self.geom, dep)
             if placement.tp.size > 1:
-                prebuilt_sweep.warm_trainer_tp(placement.tp.group, width=self.geom.hidden, rows=dep.trainer_max_tokens)
+                prebuilt_sweep.warm_trainer_tp(placement.tp.group, width=self.geom.hidden, rows=dep.trainer_max_tokens,
+                                               sp=placement.sp)
             if placement.ep.size > 1:
                 prebuilt_sweep.warm_trainer_ep(placement.ep.group, width=self.geom.hidden, rows=dep.trainer_max_tokens)
             prebuilt_env.seal("train")
@@ -613,7 +629,7 @@ class GlmLayer(_Member, Component):
         if self._body is None or self._body[1] is not anchor:
             tp, ep = self.transports()
             block = GlmBlock(self.geom, self.index, self.weights(), projections(self.deployment, geom=self.geom, placement=self.placement),
-                             latent_cache=self.deployment.latent_cache, tp=tp, ep=ep)
+                             latent_cache=self.deployment.latent_cache, tp=tp, ep=ep, sp=self.sequence_parallel())
             # the loaded operands as they are (the released codes); a side that derives (not an engine) records
             # the masters' state, the baseline of "this tensor's master was updated"
             block.adopt(digest=self.placement is None or self.placement.side != "engine")
@@ -752,11 +768,7 @@ class GlmLayer(_Member, Component):
         if experts is not None:
             # Resolve the live named Parameters at the transaction boundary, including replacement objects.
             experts.refresh(self.mlp.weights(f"{self.checkpoint_prefix()}.mlp"))
-        if profile.ON:
-            with profile.scope(self.placement, self.index, "requantize"):
-                count = self._body[0].refresh(derive=derive)
-        else:
-            count = self._body[0].refresh(derive=derive)
+        count = self._body[0].refresh(derive=derive)
         self._refreshes = getattr(self, "_refreshes", 0) + 1
         self.report_operands("refresh")
         return count
@@ -829,20 +841,13 @@ class GlmLayer(_Member, Component):
         return glm_engine.run(self, self._forward_impl, (x,), {"seq": seq})
 
     def _forward_impl(self, x, seq=None):
-        if not profile.ON:
-            return self._forward_body(x, seq)
-        with profile.scope(self.placement, self.index, "other"):
-            out = self._forward_body(x, seq)
-        if torch.is_grad_enabled():
-            profile.backward_marks(self.index, x, out)
-        return out
-
-    def _forward_body(self, x, seq=None):
         if self.placement is not None and self.placement.side == "engine":
             from . import engine as glm_engine
 
             return glm_engine.layer_step(self, x, seq)
-        return self.body().forward_train(x, packed_rows(seq, x.shape[0], x.device))
+        # under SP ``x`` is this rank's chunk; ``seq`` describes every packed row
+        tokens = x.shape[0] * (self.placement.tp.size if self.sequence_parallel() else 1)
+        return self.body().forward_train(x, packed_rows(seq, tokens, x.device))
 
     def abstract_output(self, x, seq=None):
         return torch.empty(x.shape, dtype=torch.bfloat16, device=x.device)
@@ -850,6 +855,9 @@ class GlmLayer(_Member, Component):
 
 class GlmFinal(_Member, Component):
     """Stream mean and the final GLM RMSNorm: streams ``[T, hc_mult, hidden]`` -> hidden rows bf16 ``[T, hidden]``."""
+
+    NATIVE_LAYOUT = TokenLayoutContract(TokenLayoutEffect.PRESERVE)
+    SEQUENCE_GRADIENT_REDUCTION = True
 
     def __init__(self, geom: gcfg.GlmGeometry, deployment: gcfg.Deployment, *, device="meta") -> None:
         super().__init__()
@@ -870,10 +878,7 @@ class GlmFinal(_Member, Component):
     def forward(self, x):
         from .layers import hyperhead, rms
 
-        if not profile.ON:
-            return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
-        with profile.scope(self.placement, None, "final"):
-            return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
+        return rms(hyperhead(x), self.weight, self.geom.rms_norm_eps)
 
     def abstract_output(self, x):
         return torch.empty((x.shape[0], x.shape[-1]), dtype=torch.bfloat16, device=x.device)

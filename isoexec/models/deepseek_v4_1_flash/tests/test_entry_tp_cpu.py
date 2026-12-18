@@ -37,11 +37,11 @@ def test_entry_projection_input_gradient_is_summed_over_tp(debug_model, tp, monk
     S, H, T = cfg.hc_mult, cfg.hidden_size, 4
     seen = {}
 
-    def boundary(cfg, fn, scale, base, norm_weight, carry, *, sublayer):
+    def boundary(cfg, fn, scale, base, norm_weight, carry, *, sublayer, fn_pieces):
         x = carry.x
         return x * 1, (carry.pre * 1, carry.pre * 1, x.new_zeros(x.shape[0], S, S), None), x.sum(1)
 
-    def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None):
+    def entry_projection(holder, h, cfg, layer, positions, *, linear_fn, step=None, lowbit=False):
         seen["h"] = h
         return 3 * h, (None, None), 5 * h
 

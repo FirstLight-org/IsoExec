@@ -104,12 +104,6 @@
       "reason": "Test-only stock FlashMLA comparator and its required metadata helper. The MLA qualification harness measures upstream behavior and sensitivity to occupancy; production MLA execution does not import this harness or bind this upstream implementation."
     },
     {
-      "path": "ops/attention/varlen_backend.py",
-      "prefix": "vllm.v1.kv_cache_interface",
-      "category": "c",
-      "reason": "The KVCacheSpec type the CUSTOM backend's spec hooks take and return when vLLM plans the cache pages. Plumbing for the same registration."
-    },
-    {
       "path": "ops/attention/tests/test_varlen_backend_contract_cpu.py",
       "prefix": "vllm.v1.kv_cache_interface",
       "category": "gate",
@@ -140,16 +134,28 @@
       "reason": "Gate test: imports the upstream implementation in order to compare ours with it. Megatron's RankGenerator builds the dense and expert groups, so the EP mesh under test is Megatron's own."
     },
     {
-      "path": "ops/attention/deepseek_v41_cache_sm100/ops.py",
-      "prefix": "megatron.core.parallel_state",
-      "category": "c",
-      "reason": "Reads the trainer's TP degree when Megatron's model parallel state is initialized, to admit or refuse the non-default cudnn sparse-attention backward. Plumbing; no numerics."
-    },
-    {
       "path": "ops/kda/glm_sm100/engine.py",
       "prefix": "vllm.model_executor.layers.mamba.checkpoint",
       "category": "c",
       "reason": "vLLM's prefix-cache checkpoint exporter copies the pre-convolution windows into the vLLM-owned Mamba pages it allocated. Plumbing for vLLM's prefix caching; the recurrence state is published by our kernel."
+    },
+    {
+      "path": "ops/attention/deepseek_v41_cache_sm100/tests/test_paged_lowbit_gpu.py",
+      "prefix": "vllm.models.deepseek_v41.common.rope",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. vLLM's own build_deepseek_v4_rope cache is the comparator for rope_table, the one RoPE table every V4.1 recipe reads. Skipped without vLLM."
+    },
+    {
+      "path": "ops/attention/deepseek_v41_cache_sm100/tests/test_paged_lowbit_gpu.py",
+      "prefix": "vllm.config",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. The VllmConfig context vLLM requires to build that RoPE comparator."
+    },
+    {
+      "path": "ops/attention/sparse_sm100/tests/test_dualrail_lowbit_gpu.py",
+      "prefix": "vllm._flashmla_C",
+      "category": "gate",
+      "reason": "Gate test: imports the upstream implementation in order to compare ours with it. vLLM's FlashMLA extension runs native's fused_norm_rope_attn_rope_cast_decode, the comparator the low-bit dual-rail leaf must match bit for bit."
     }
   ]
 }

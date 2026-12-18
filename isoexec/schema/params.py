@@ -9,8 +9,10 @@ from typing import Literal
 
 SHARD_KINDS = ("replicated", "col", "row", "expert")
 
-# The held-dtype names a declaration uses, and the ``torch`` attribute each one resolves to.
-TORCH_DTYPES = {"bf16": "bfloat16", "fp32": "float32", "fp16": "float16"}
+# The held-dtype names a declaration uses, and the ``torch`` attribute each one resolves to. The last three hold an
+# encoding as stored (a release checkpoint's FP8 E4M3 codes, UE8M0 block scales, packed E2M1 pairs), never trained.
+TORCH_DTYPES = {"bf16": "bfloat16", "fp32": "float32", "fp16": "float16", "fp8_e4m3": "float8_e4m3fn",
+                "ue8m0": "float8_e8m0fnu", "int8": "int8"}
 
 
 class HeldDtypeError(ValueError):
@@ -18,7 +20,7 @@ class HeldDtypeError(ValueError):
 
 
 def torch_dtype(name: str):
-    """'bf16' | 'fp32' | 'fp16' -> torch.dtype (imported lazily; the table itself is torch-free)."""
+    """A ``TORCH_DTYPES`` name ('bf16', 'fp32', ...) -> torch.dtype (imported lazily; the table itself is torch-free)."""
     import torch
 
     try:

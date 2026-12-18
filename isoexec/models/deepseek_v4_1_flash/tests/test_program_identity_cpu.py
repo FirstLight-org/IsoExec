@@ -104,6 +104,7 @@ def _trainer_stream(ident):
     src = IsoExecWeightSource.__new__(IsoExecWeightSource)
     src._module, src._groups, src._tp_group, src._pp_group, src._head_name = module, None, one, one, None
     src._identity = identity.encode(identity.stage_identity(module))
+    src._verify = False
     stream = list(src.iter_full())
     assert [m.name for m in src.metadata] == [identity.NAME, "body.member.weight"]
     assert stream[0][0] == identity.NAME
