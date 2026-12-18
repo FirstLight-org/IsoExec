@@ -1024,6 +1024,22 @@ FLAGS: List[Flag] = [
         "kernel measured faster on fp32 nodes at M >= 256. Agreed across the TP group at first use.",
     ),
     Flag(
+        "ISOEXEC_PIK_SCHED_RACE",
+        "0",
+        ("both",),
+        "pik row-parallel GEMM schedule pick where no static rule decides (a device that is neither Hopper nor "
+        "Blackwell, or a Hopper leaf tree the sm90 producer cannot serve): 1 races the admitted schedules by wall "
+        "clock at the first call of a shape bucket (per process), 0 takes the first admitted in candidate order",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Never read for a Hopper shape the sm90 producer serves (the offline table up to M 8192, its top row "
+        "above it, the sm90 producer where the table has no admitted entry) nor on Blackwell: production picks are "
+        "a fixed function of the shape. A race is a per-process "
+        "wall-clock outcome, so two ranks or the two runtimes may land on different admitted schedules; admission "
+        "is bit for bit only where the sm90 producer is the reference (elsewhere it is the eager leaf tree at "
+        "rtol), hence a compared switch. Every pick this flag decides is logged (pik.gemm.SCHED_COUNTS).",
+    ),
+    Flag(
         "ISOEXEC_PIK_OWNER_ROUTE",
         "0",
         ("both",),
@@ -1718,6 +1734,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_OWNER_PUSH",
     "ISOEXEC_PIK_OWNER_ROUTE",
     "ISOEXEC_PIK_P2P",
+    "ISOEXEC_PIK_SCHED_RACE",
     "ISOEXEC_SHARD_SAMPLER",
     "ISOEXEC_TARGET_BATCH",
     "ISOEXEC_TRAINER_BUCKET_PACK",

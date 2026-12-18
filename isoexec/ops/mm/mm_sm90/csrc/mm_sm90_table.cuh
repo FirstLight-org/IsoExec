@@ -91,18 +91,39 @@
   X(pp_64x128_t1_f32, 64, 128, 1, 1, PP, float, 1, 1, 0, 0, 0)                   \
   X(co_128x128_t1_f32, 128, 128, 1, 1, CO, float, 1, 1, 0, 0, 0)
 
+// decode-M fp32 node tiles: narrow weight-row tiles with a bounded pipeline, so that a small-M rank fills every
+// SM with whole-K tiles (no cross-CTA reduction; same chains, same fold): t3 serves 1, 2, 4 and 8 leaves
+#define ISOEXEC_MM_SM90_TU13(X)                                               \
+  X(ws_64x16_s8_t3_f32, 64, 16, 1, 1, WS, float, 1, 3, 0, 8, 0)               \
+  X(ws_64x32_s8_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 0, 8, 0)
+
+#define ISOEXEC_MM_SM90_TU14(X)                                               \
+  X(sw_64x64_s6_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 1, 6, 0)               \
+  X(sw_64x48_s6_t3_f32, 64, 48, 1, 1, WS, float, 1, 3, 1, 6, 0)
+
+#define ISOEXEC_MM_SM90_TU15(X)                                               \
+  X(sw_64x16_s16_t3_f32, 64, 16, 1, 1, WS, float, 1, 3, 1, 16, 0)             \
+  X(sw_64x32_s12_t3_f32, 64, 32, 1, 1, WS, float, 1, 3, 1, 12, 0)             \
+  X(sw_64x64_s8_t3_f32, 64, 64, 1, 1, WS, float, 1, 3, 1, 8, 0)
+
+// swapped fp32 fold, token tiles for M in (64, 128] and, at one leaf, M in (256, 512] (<= 4 token tiles)
+#define ISOEXEC_MM_SM90_TU16(X)                                               \
+  X(sw_64x96_s6_t3_f32, 64, 96, 1, 1, WS, float, 1, 3, 1, 6, 0)               \
+  X(sw_64x128_s4_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 1, 4, 0)             \
+  X(sw_64x128_s6_t3_f32, 64, 128, 1, 1, WS, float, 1, 3, 1, 6, 0)
+
 // large-M onchip folds on the 128x128 cooperative tile: 4 and 8 segments per CTA. The lowest tree level waits
 // in registers, the levels above it in a per-CTA global (L2-resident) slot (`s`). fp32 node (pik node wire)
 // and bf16 root (TP1: the whole tree on one device, rounded once where it is stored)
-#define ISOEXEC_MM_SM90_TU13(X)                                                 \
+#define ISOEXEC_MM_SM90_TU17(X)                                                 \
   X(co_128x128_t2s1_f32, 128, 128, 1, 1, CO, float, 1, 2, 0, 0, 1)
 
-#define ISOEXEC_MM_SM90_TU14(X)                                                 \
+#define ISOEXEC_MM_SM90_TU18(X)                                                 \
   X(co_128x128_t3s2, 128, 128, 1, 1, CO, cutlass::bfloat16_t, 0, 3, 0, 0, 2)
 
 // large-M single chains whose epilogue overlaps the next tile: pingpong fp32 roots (one leaf per rank, a short K
 // extent: the fp32 store of one consumer's tile runs under the other consumer's mainloop)
-#define ISOEXEC_MM_SM90_TU15(X)                                                 \
+#define ISOEXEC_MM_SM90_TU19(X)                                                 \
   X(pp_128x128_f32, 128, 128, 1, 1, PP, float, 1, 0, 0, 0, 0)                   \
   X(pp_64x256_f32, 64, 256, 1, 1, PP, float, 1, 0, 0, 0, 0)                     \
   X(pp_128x128_c2_f32, 128, 128, 2, 1, PP, float, 1, 0, 0, 0, 0)                \
@@ -110,7 +131,7 @@
   X(co_128x128_t3, 128, 128, 1, 1, CO, cutlass::bfloat16_t, 0, 3, 0, 0, 0)      \
   X(co_128x128_t2_f32, 128, 128, 1, 1, CO, float, 1, 2, 0, 0, 0)
 
-#define ISOEXEC_MM_SM90_NTU 16
+#define ISOEXEC_MM_SM90_NTU 20
 
 // The same configurations (same mainloop, same bits) with the chunk epilogue (kEpi = 2, mm_sm90_chunk.cuh): the
 // producer K1 of the fused large-M row-parallel site. Cooperative fp32 node configs only. Own translation unit.
@@ -139,7 +160,8 @@
   ISOEXEC_MM_SM90_TU0(X) ISOEXEC_MM_SM90_TU1(X) ISOEXEC_MM_SM90_TU2(X) ISOEXEC_MM_SM90_TU3(X) \
   ISOEXEC_MM_SM90_TU4(X) ISOEXEC_MM_SM90_TU5(X) ISOEXEC_MM_SM90_TU6(X) ISOEXEC_MM_SM90_TU7(X) \
   ISOEXEC_MM_SM90_TU8(X) ISOEXEC_MM_SM90_TU9(X) ISOEXEC_MM_SM90_TU10(X) ISOEXEC_MM_SM90_TU11(X) \
-  ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X)
+  ISOEXEC_MM_SM90_TU12(X) ISOEXEC_MM_SM90_TU13(X) ISOEXEC_MM_SM90_TU14(X) ISOEXEC_MM_SM90_TU15(X) \
+  ISOEXEC_MM_SM90_TU16(X) ISOEXEC_MM_SM90_TU17(X) ISOEXEC_MM_SM90_TU18(X) ISOEXEC_MM_SM90_TU19(X)
 
 #define ISOEXEC_MM_SM90_KS_WS cutlass::gemm::KernelTmaWarpSpecialized
 #define ISOEXEC_MM_SM90_ES_WS cutlass::epilogue::TmaWarpSpecialized
