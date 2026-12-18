@@ -314,6 +314,80 @@ def test_padding_puts_every_cut_on_the_alignment(tp, cp, align):
             require_aligned_cuts(ContiguousPlan.build(cu, cp, rank), align, site="test")
 
 
+# --------------------------------------------------------------------------- conv input gradient, exact -----
+
+def _conv_only(world: World, x, w, dout, *, mode=None):
+    """The conv-tail hand-off alone: returns (y, dx, dw)."""
+    from isoexec.ops.gdn.cp import make_cp_conv as mk
+
+    convs = [mk(tap_conv, transport_factory=world.transport(r), cp=world.cp, rank=r, site="layer.gdn.conv")
+             for r in range(world.cp)]
+    leaves = [x[world.rows(r)].detach().clone().requires_grad_(True) for r in range(world.cp)]
+    wp = w.detach().clone().requires_grad_(True)
+    if mode == "recompute":
+        with torch.no_grad(), cp_region("record"):
+            first = [convs[r](leaves[r], wp, world.cus[r]) for r in range(world.cp)]
+        with cp_region("replay"):
+            outs = [convs[r](leaves[r], wp, world.cus[r]) for r in reversed(range(world.cp))][::-1]
+        assert all(torch.equal(a_, b_) for a_, b_ in zip(first, outs))
+    else:
+        outs = [convs[r](leaves[r], wp, world.cus[r]) for r in range(world.cp)]
+    for r in reversed(range(world.cp)):
+        torch.autograd.backward(outs[r], dout[world.rows(r)])
+    return torch.cat([o.detach() for o in outs]), torch.cat([leaf.grad for leaf in leaves]), wp.grad
+
+
+def _exact_cu(cp: int, seed: int) -> list[int]:
+    """Packs whose every cut has >= w-1 rows of the cut sequence on both sides (some cuts land 1-2 rows into a
+    sequence, so the tail is shorter than w-1 and carries the true sequence start)."""
+    from isoexec.ops.gdn.cp import exact_links
+
+    rng = random.Random(seed)
+    for _ in range(1000):
+        local = 8 * rng.randint(2, 5)
+        total = local * cp
+        cuts = sorted(rng.sample(range(1, total), rng.randint(1, 6)))
+        cu = [0, *cuts, total]
+        if all(exact_links(ContiguousPlan.build(cu, cp, r), WIDTH) for r in range(cp)) and any(
+                ContiguousPlan.build(cu, cp, r).recv_prev for r in range(cp)):
+            return cu
+    raise AssertionError("no exact pack found")
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("cp", [2, 4, 8])
+def test_conv_input_gradient_is_bitwise_across_cuts(cp, dtype):
+    """Every row's conv input gradient equals CP=1's bitwise, including the w-1 rows before each cut; the forward
+    is unchanged; the weight gradient (a token sum) stays close; recompute gives the same bits."""
+    for seed in range(4):
+        cu = _exact_cu(cp, seed=100 * cp + seed)
+        x, _, _, w, _, _, _ = _gdn_inputs(cu[-1], seed=seed)
+        x = x.to(dtype)
+        dout = torch.randn(x.shape, generator=torch.Generator().manual_seed(seed + 9)).to(dtype)
+        ref_y, ref_dx, ref_dw = _conv_only(World(cu, 1), x, w, dout)
+        y, dx, dw = _conv_only(World(cu, cp), x, w, dout)
+        assert torch.equal(y, ref_y)
+        assert torch.equal(dx, ref_dx), (cu, (dx != ref_dx).nonzero()[:5].tolist())
+        torch.testing.assert_close(dw, ref_dw, rtol=1e-4, atol=1e-4)
+        y_r, dx_r, dw_r = _conv_only(World(cu, cp), x, w, dout, mode="recompute")
+        assert torch.equal(y_r, y) and torch.equal(dx_r, dx) and torch.equal(dw_r, dw)
+
+
+def test_conv_short_pieces_fall_back_to_the_cotangent_hand_off():
+    """A tail that passes through a rank (pieces shorter than w-1) is outside the exact form: it keeps the
+    cotangent hand-off, correct to rounding."""
+    from isoexec.ops.gdn.cp import exact_links
+
+    cu, cp = [0, 16], 8
+    assert not exact_links(ContiguousPlan.build(cu, cp, 0), WIDTH)
+    x, _, _, w, _, _, _ = _gdn_inputs(cu[-1], seed=3)
+    dout = torch.randn(x.shape, generator=torch.Generator().manual_seed(4))
+    ref_y, ref_dx, ref_dw = _conv_only(World(cu, 1), x, w, dout)
+    y, dx, dw = _conv_only(World(cu, cp), x, w, dout)
+    assert torch.equal(y, ref_y)
+    _close([dx, dw], [ref_dx, ref_dw])
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # The backward messages pair for every requires_grad pattern, and a misaligned cut anywhere in the microbatch
 # is refused by every rank (before any message), not only by the cut's two ranks.
@@ -444,3 +518,62 @@ def test_halo_rows_are_computed_once_per_plan_and_width(monkeypatch):
     assert expected[30] == [(0, 12), (12, 0), (0, 8), (8, 0)]  # capped by the rows since the sequence start
     with pytest.raises(cp_contiguous.CpPlanError):
         fresh[0].halo(0)
+
+
+@pytest.mark.parametrize("train", ["x", "w", "x+w", "none"])
+@pytest.mark.parametrize("exact", [True, False])
+def test_conv_hand_off_pairs_its_backward_for_every_requires_grad_pattern(train, exact):
+    """For the conv hand-off (exact window VJP and cotangent fallback): with x frozen and w
+    trainable, x trainable and w frozen, or both frozen, every backward message is consumed and the trainable
+    operand's gradient matches CP=1."""
+    from isoexec.ops.gdn.cp import exact_links
+    from isoexec.ops.gdn.cp import make_cp_conv as mk
+
+    cp = 4 if exact else 8
+    cu = _exact_cu(cp, seed=7) if exact else [0, 16]
+    assert all(exact_links(ContiguousPlan.build(cu, cp, r), WIDTH) for r in range(cp)) == exact
+    x, _, _, w, _, _, _ = _gdn_inputs(cu[-1], seed=5)
+    dout = torch.randn(x.shape, generator=torch.Generator().manual_seed(6))
+
+    def run(world):
+        convs = [mk(tap_conv, transport_factory=world.transport(r), cp=world.cp, rank=r, site="layer.gdn.conv")
+                 for r in range(world.cp)]
+        xs = [x[world.rows(r)].detach().clone().requires_grad_("x" in train) for r in range(world.cp)]
+        wp = w.detach().clone().requires_grad_("w" in train)
+        outs = [convs[r](xs[r], wp, world.cus[r]) for r in range(world.cp)]
+        for r in reversed(range(world.cp)):
+            if outs[r].requires_grad:
+                torch.autograd.backward(outs[r], dout[world.rows(r)])
+        assert not {k: len(q) for k, q in world.box.items() if q}, "unconsumed hand-off messages"
+        return (torch.cat([o.detach() for o in outs]), torch.cat([t.grad for t in xs]) if "x" in train else None,
+                wp.grad)
+
+    ref = run(World(cu, 1))
+    got = run(World(cu, cp))
+    assert torch.equal(got[0], ref[0])
+    if "x" in train:
+        assert (torch.equal if exact else _close_one)(got[1], ref[1])
+    if "w" in train:
+        torch.testing.assert_close(got[2], ref[2], rtol=1e-4, atol=1e-4)
+
+
+def _close_one(a, b):
+    torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-5)
+    return True
+
+
+def test_the_exact_link_verdict_is_computed_once_per_plan_and_width(monkeypatch):
+    """``exact_links`` picks the conv hand-off's backward form in every conv call; it walks every cut of the
+    microbatch (O(cp * sequences) host work), so the plan keeps the verdict per width."""
+    from isoexec.ops.gdn import cp as gdn_cp
+
+    cu = _exact_cu(4, seed=7)
+    plans = [ContiguousPlan.build(cu, 4, r) for r in range(4)]
+    short = ContiguousPlan.build([0, 16], 8, 3)  # 2 rows per rank: a width-4 tail passes through a rank
+    walks = []
+    real = gdn_cp._exact_links
+    monkeypatch.setattr(gdn_cp, "_exact_links", lambda plan, width: walks.append((plan.rank, width)) or real(plan, width))
+    for _ in range(3):  # three layers
+        assert all(gdn_cp.exact_links(p, WIDTH) for p in plans)
+        assert not gdn_cp.exact_links(short, WIDTH) and gdn_cp.exact_links(short, 2)
+    assert sorted(walks) == sorted([(r, WIDTH) for r in range(4)] + [(3, WIDTH), (3, 2)])
