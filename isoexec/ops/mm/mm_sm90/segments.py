@@ -170,6 +170,7 @@ class ConfigSpec:
     out_fp32: int
     levels: int
     swap: int = 0     #: 1: tokens on the wgmma N side (block_m tiles weight rows, block_n tokens)
+    stash: int = 0    #: of ``levels``, how many wait in a per-CTA global slot (cooperative tiles only)
 
 
 #: Mirrors csrc/mm_sm90_table.cuh; ops.config_ids() checks every field in both directions.
@@ -237,6 +238,17 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "sw_64x96_s6_t3_f32": ConfigSpec(64, 96, 1, 1, "ws", 1, 3, 1),
     "sw_64x128_s4_t3_f32": ConfigSpec(64, 128, 1, 1, "ws", 1, 3, 1),
     "sw_64x128_s6_t3_f32": ConfigSpec(64, 128, 1, 1, "ws", 1, 3, 1),
+    # large-M onchip folds (4/8 segments per CTA): the lowest tree level in registers, the levels above it in a
+    # per-CTA global slot (``stash``)
+    "co_128x128_t2s1_f32": ConfigSpec(128, 128, 1, 1, "cooperative", 1, 2, 0, 1),
+    "co_128x128_t3s2": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3, 0, 2),
+    # pingpong fp32 roots: the epilogue of one consumer under the other's mainloop
+    "pp_128x128_f32": ConfigSpec(128, 128, 1, 1, "pingpong", 1, 0),
+    "pp_64x256_f32": ConfigSpec(64, 256, 1, 1, "pingpong", 1, 0),
+    "pp_128x128_c2_f32": ConfigSpec(128, 128, 2, 1, "pingpong", 1, 0),
+    "co_128x128_t3s1": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3, 0, 1),
+    "co_128x128_t3": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3),
+    "co_128x128_t2_f32": ConfigSpec(128, 128, 1, 1, "cooperative", 1, 2),
 }
 
 

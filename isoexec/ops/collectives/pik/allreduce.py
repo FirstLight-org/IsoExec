@@ -58,6 +58,10 @@ def _get_sym_pool(registry, key, n, device, group, dtype, pool_type):
         registry[key] = pool
         if previous is not None and previous._captured:
             _CAPTURED_POOLS.append(previous)
+        if previous is not None:
+            # memoized plans of shapes that are not called again would keep the replaced pool (and the peers'
+            # views of it) alive: unbind them now; a plan re-binds to the registry's pool on its next call
+            _unbind_plans(previous)
     if not pool._captured and _capturing():
         pool._captured = True
     return pool
@@ -227,6 +231,7 @@ def rendezvous(tensor: torch.Tensor, group):
     counts = counts.tolist()
     if len(set(counts)) > 1:
         _SKEWED.add(key)
+        _lane.PLAN_EPOCH[0] += 1
         raise SymmetricSetupSkew(
             f"group {key}: its ranks have performed {counts} symmetric-memory setups; a rendezvous now "
             "would wait on keys some never write. This group takes the NCCL transport (same bits).")
@@ -1068,30 +1073,117 @@ def _tree_all_reduce_nccl(partial: torch.Tensor, group, out: torch.Tensor | None
     return out.to(torch.bfloat16) if want_bf16_root else out
 
 
-def _tree_reduce_scatter_p2p(partial: torch.Tensor, group) -> torch.Tensor:
+#: ``ISOEXEC_PIK_PLAN_MEMO`` (default on): steady-state reduce-scatters reuse the plan of their (group, shape,
+#: dtype, root, device) made by the first call -- world / rank, the group-agreed transport decision (P2P
+#: admission, byte cap, setup skew), the staging pool, the peers' buffer views per pool phase, the kernel and its
+#: grid -- instead of re-deriving them per call. Same kernels on the same buffers with the same arguments: no bit
+#: depends on it. A plan is rebuilt when a decision input moved (``lane.PLAN_EPOCH``) and re-binds its pool when
+#: growth replaced it; none is made during a capture (the eager decisions come first).
+ENV_PLAN_MEMO = "ISOEXEC_PIK_PLAN_MEMO"
+_PLAN_MEMO = os.environ.get(ENV_PLAN_MEMO, "1").strip() not in ("0", "false", "no", "off")
+_RS_PLANS: dict = {}
+#: Bound of the memo: a trainer with variable sequence lengths makes one plan per distinct shape. Oldest first out;
+#: an evicted shape decides again on its next call exactly as a first call does (the group-agreed inputs are cached
+#: per group, so no rank can decide differently). Every rank makes the same sequence of calls, so every rank
+#: evicts the same plans.
+_RS_PLAN_CAP = 256
+PLAN_COUNTS = {"rs_built": 0, "rs_hits": 0, "rs_pool_rebinds": 0, "rs_evicted": 0, "rs_unbound": 0}
+
+
+def _remember_plan(key, plan) -> None:
+    _RS_PLANS.pop(key, None)
+    _RS_PLANS[key] = plan
+    PLAN_COUNTS["rs_built"] += 1
+    while len(_RS_PLANS) > max(1, _RS_PLAN_CAP):
+        del _RS_PLANS[next(iter(_RS_PLANS))]
+        PLAN_COUNTS["rs_evicted"] += 1
+
+
+def _unbind_plans(pool) -> None:
+    """Drop every memoized plan's references to ``pool`` (replaced by growth): the pool and the peers' views."""
+    for plan in _RS_PLANS.values():
+        if plan.pool is pool:
+            plan.pool, plan.peers, plan.replaced = None, [None, None], True
+            PLAN_COUNTS["rs_unbound"] += 1
+
+
+def release_group(group) -> None:
+    """Drop the memoized plans of ``group`` (their strong references to the group, its staging pool and the
+    peers' views). Call on every rank before the group is destroyed; a later call on a group of the same ranks
+    decides again as a first call does."""
+    gid = id(group)
+    for k in [k for k in _RS_PLANS if k[0] == gid]:
+        del _RS_PLANS[k]
+
+
+class _RSPlan:
+    __slots__ = ("group", "epoch", "world", "rank", "n", "chunk", "out_shape", "cast", "p2p", "pkey", "pool",
+                 "peers", "replaced", "kernel", "grid")
+
+    def __init__(self, group, world, rank, partial, root_dtype, p2p):
+        self.group = group                      # strong ref: the key's id(group) cannot be reused meanwhile
+        self.epoch = _lane.PLAN_EPOCH[0]
+        self.world, self.rank = world, rank
+        self.n = partial.numel()
+        self.chunk = self.n // world
+        self.out_shape = (partial.shape[0] // world, *partial.shape[1:])
+        self.cast = (root_dtype or partial.dtype) == torch.bfloat16
+        self.p2p = p2p
+        self.pkey = (partial.device, _group_key(group), partial.dtype)   # _sym_in_pool's registry key
+        self.pool = None
+        self.peers = [None, None]
+        self.replaced = False       # growth replaced the pool this plan was bound to (unbound, not yet re-bound)
+        self.kernel = p2p_allreduce_kernel(world, push=False, in_bf16=partial.dtype == torch.bfloat16,
+                                           out_bf16=False, vec=1) if p2p else None
+        self.grid = ((self.chunk + 1023) // 1024,)
+
+
+def plan_counts() -> dict:
+    return {**PLAN_COUNTS, "rs_plans": len(_RS_PLANS), "rs_plan_cap": _RS_PLAN_CAP, "memo": _PLAN_MEMO}
+
+
+def _tree_reduce_scatter_p2p(partial: torch.Tensor, group, plan: _RSPlan | None = None) -> torch.Tensor:
     """Reduce this rank's slice with the scalar tree and an FP32 root; keep the final cast separate."""
     import triton
 
     from .lane import fence
 
     fence(partial.device)
-    world, rank = dist.get_world_size(group), dist.get_rank(group)
-    n = partial.numel()
-    chunk = n // world
-    pool = _sym_in_pool(n, partial.device, group, partial.dtype)
+    if plan is not None and plan.pool is not None and _SYM_IN.get(plan.pkey) is plan.pool:
+        world, rank, n, chunk, pool = plan.world, plan.rank, plan.n, plan.chunk, plan.pool
+        if not pool._captured and _capturing():
+            pool._captured = True               # as _get_sym_pool records it: captured pointers outlive growth
+    else:
+        world, rank = dist.get_world_size(group), dist.get_rank(group)
+        n = partial.numel()
+        chunk = n // world
+        pool = _sym_in_pool(n, partial.device, group, partial.dtype)
+        if plan is not None:
+            if plan.pool is not None or plan.replaced:     # growth replaced (and unbound) the pool it was bound to
+                PLAN_COUNTS["rs_pool_rebinds"] += 1
+            plan.pool, plan.peers, plan.replaced = pool, [None, None], False
     inp, handle = pool.stage()
     if partial.data_ptr() != inp.data_ptr():
         inp[:n].copy_(partial.view(-1))
     handle.barrier()
-    peers = [
-        handle.get_buffer(r, (n,), partial.dtype).narrow(0, rank * chunk, chunk)
-        for r in range(world)
-    ]
+    peers = plan.peers[pool.phase] if plan is not None else None
+    if peers is None:
+        peers = [
+            handle.get_buffer(r, (n,), partial.dtype).narrow(0, rank * chunk, chunk)
+            for r in range(world)
+        ]
+        if plan is not None:
+            plan.peers[pool.phase] = peers
     out = torch.empty(chunk, device=partial.device, dtype=torch.float32)
-    kernel = p2p_allreduce_kernel(
-        world, push=False, in_bf16=partial.dtype == torch.bfloat16, out_bf16=False, vec=1
-    )
-    kernel[(triton.cdiv(chunk, 1024),)](*peers, out, 0, chunk, BLOCK=1024, num_warps=4)
+    if plan is not None:
+        kernel, grid = plan.kernel, plan.grid
+    else:
+        kernel = p2p_allreduce_kernel(
+            world, push=False, in_bf16=partial.dtype == torch.bfloat16, out_bf16=False, vec=1
+        )
+        grid = (triton.cdiv(chunk, 1024),)
+    # Through the memoized launcher: the same CompiledKernel, grid and arguments (the plain call when it is off).
+    fastlaunch(kernel, grid, *peers, out, 0, chunk, BLOCK=1024, num_warps=4)
     pool.flip()
     return out
 
@@ -1102,6 +1194,26 @@ def tree_reduce_scatter(
     root_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Return this rank's equal row slice of the fixed-tree reduction, using P2P when available."""
+    if _PLAN_MEMO:
+        plan = _RS_PLANS.get((id(group), partial.shape, partial.dtype, root_dtype, partial.get_device()))
+        if plan is not None and plan.epoch == _lane.PLAN_EPOCH[0]:
+            PLAN_COUNTS["rs_hits"] += 1
+            partial = partial.contiguous()
+            if plan.p2p:
+                try:
+                    mine = _tree_reduce_scatter_p2p(partial, group, plan)
+                except Exception as exc:  # noqa: BLE001 -- the same visible fallback as the first call's
+                    _note_p2p_fallback(exc, partial, plan.world, operation="reduce-scatter")
+                else:
+                    _note_transport("p2p", _tree_reduce_scatter_p2p)
+                    res = mine.view(plan.out_shape)
+                    return res.to(torch.bfloat16) if plan.cast else res
+            return _tree_reduce_scatter_nccl(partial, group, plan.world, plan.out_shape, plan.cast)
+    return _tree_reduce_scatter_first(partial, group, root_dtype)
+
+
+def _tree_reduce_scatter_first(partial, group, root_dtype):
+    """The undecided call: every check and group-agreed decision, then the plan for the calls that follow."""
     assert partial.dtype in (
         torch.float32,
         torch.bfloat16,
@@ -1122,18 +1234,32 @@ def tree_reduce_scatter(
         "dim to divide the TP size; pad the sequence (or run SP off for this shape)."
     )
 
+    key = (id(group), partial.shape, partial.dtype, root_dtype, partial.get_device())
     partial = partial.contiguous()
     out_shape = (partial.shape[0] // world, *partial.shape[1:])
+    # a plan only from an eager CUDA call: the group-agreed decisions are made eagerly (none inside a capture)
+    remember = _PLAN_MEMO and partial.is_cuda and partial.numel() > 0 and not _capturing()
     if partial.is_cuda and partial.numel() and p2p_available(group) and _p2p_size_ok(partial, group):
+        plan = _RSPlan(group, world, dist.get_rank(group), partial, root_dtype, True) if remember else None
         try:
-            mine = _tree_reduce_scatter_p2p(partial, group)
+            mine = _tree_reduce_scatter_p2p(partial, group, plan)
         except Exception as exc:  # noqa: BLE001 -- same visible fallback as all-reduce
             _note_p2p_fallback(exc, partial, world, operation="reduce-scatter")
+            remember = False                  # the next call decides again, as it always has
         else:
+            if plan is not None:
+                _remember_plan(key, plan)
             _note_transport("p2p", _tree_reduce_scatter_p2p)
             res = mine.view(out_shape)
             return res.to(torch.bfloat16) if (root_dtype or partial.dtype) == torch.bfloat16 else res
 
+    cast = (root_dtype or partial.dtype) == torch.bfloat16
+    if remember:
+        _remember_plan(key, _RSPlan(group, world, dist.get_rank(group), partial, root_dtype, False))
+    return _tree_reduce_scatter_nccl(partial, group, world, out_shape, cast)
+
+
+def _tree_reduce_scatter_nccl(partial, group, world, out_shape, cast):
     # Send BF16 leaves unchanged and widen inside the tree; internal nodes stay FP32.
 
     n = partial.numel()
@@ -1149,4 +1275,4 @@ def tree_reduce_scatter(
 
     _note_transport("nccl", _tree_reduce)
     res = mine.view(out_shape)
-    return res.to(torch.bfloat16) if (root_dtype or partial.dtype) == torch.bfloat16 else res
+    return res.to(torch.bfloat16) if cast else res

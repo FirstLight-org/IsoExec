@@ -183,8 +183,7 @@ def test_placement_binding_on_meta(debug_model):
     model = copy.deepcopy(debug_model)
     with pytest.raises(Exception, match="TP = 3"):
         model.layers()[0].apply_placement(placement(3, 0), site="layers.0")
-    # token-disjoint EP training (the recipe's trainer layout): the router and the shared expert are
-    # summed over the EP group inside ep_moe_train, so Megatron reduces them as expert tensors, not again over EP
+    # EP training: the router and shared expert are summed over EP once per step (ep_step_sum), not again by Megatron
     from isoexec.models.deepseek_v4_1_flash.providers import _ep_moe
     disjoint = copy.deepcopy(debug_model).layers()[0]
     disjoint.apply_placement(placement(1, 0, 2, 1), site="layers.0")
@@ -200,6 +199,21 @@ def test_placement_binding_on_meta(debug_model):
     assert {n for n, p in disjoint.named_parameters() if not p.is_meta and getattr(p, "allreduce", True) is False
             and getattr(p, "ep_replicated", False)} == marked
     assert ep_marks.missing_marks(disjoint.ffn) == [] and verify_ep_marks(disjoint) == 1
+    # EP of whole TP groups (TP2 inside EP4): rows replicated over TP, each TP rank homes 1/TP of them (ep.home)
+    from isoexec.ops.collectives import ep_step_sum
+    tp_group, ep_group, one = object(), object(), Axis(1, 0, None)
+    general = copy.deepcopy(debug_model).layers()[0]
+    general.apply_placement(Placement(tp=Axis(2, 1, tp_group), ep=Axis(4, 3, ep_group), dp=Axis(2, 1, object()),
+                                      pp=one, etp=one, cp=one, side="trainer", leaves=8), site="layers.0")
+    assert not general.ep.partitioned and general.ep.home.group is tp_group and general.moe_forward is _ep_moe
+    assert general.ffn.held_experts() == tuple(range(3 * E // 4, E)) == general.ep.local
+    assert {n for n, p in general.named_parameters() if getattr(p, ep_step_sum.GROUP_ATTR, None) is ep_group} == marked
+    assert {n for n, p in disjoint.named_parameters() if getattr(p, ep_step_sum.GROUP_ATTR, None) is not None} == marked
+    # EP = TP on the trainer: the same marks (the EP group is the TP group's ranks)
+    same = copy.deepcopy(debug_model).layers()[0]
+    same.apply_placement(placement(2, 1, 2, 1), site="layers.0")
+    assert {n for n, p in same.named_parameters() if getattr(p, "allreduce", True) is False} == marked
+    assert same.ep.home is not None and not same.ep.partitioned
     # pipeline stages need declared, admissible starts
     one = Axis(1, 0, None)
     staged = Placement(tp=one, ep=one, dp=one, pp=Axis(2, 0, object()), etp=one, cp=one, side="trainer", leaves=8)
@@ -587,6 +601,31 @@ def test_derived_weight_guard_compares_versions_without_a_walk_and_probes_conten
     assert flags == {"layer 0: w0": 1, "layer 1: cat": 0, f"layer 1: f32:{id(norm)}": 0}
 
 
+def test_derived_weight_tensors_are_what_the_refresh_rewrites():
+    """What a level-2 sleep may discard: every derived copy the refresh rewrites in full, never a source alias."""
+    from torch import nn
+    from isoexec.ops.attention.deepseek_v41_cache_sm100 import ops as attn_ops
+    row = nn.Linear(4, 3)
+    norm = nn.Parameter(torch.ones(3))                              # FP32: its FP32 "copy" is the parameter itself
+    gain = nn.Parameter(torch.ones(3, dtype=torch.bfloat16))        # BF16: a real FP32 copy
+    row.register_parameter("norm", norm)
+    row.register_parameter("gain", gain)
+    cat = attn_ops._cache(row).get("cat", (row.weight, row.bias),
+                                   lambda: torch.cat([row.weight.flatten(), row.bias]).bfloat16())
+    pair = attn_ops._cache(row).get("pair", (row.weight,), lambda: (row.weight.t().contiguous(), row.weight.sum(0)))
+    attn_ops._cache(row).get("alias", (row.weight,), lambda: row.weight)
+    attn_ops.f32_param(norm)
+    copy = attn_ops.f32_param(gain)
+    got = attn_ops.derived_weight_tensors(row)
+    assert [t.data_ptr() for t in got] == [cat.data_ptr(), pair[0].data_ptr(), pair[1].data_ptr(), copy.data_ptr()]
+    want = [t.clone() for t in got]
+    with torch.no_grad():
+        for t in got:
+            t.fill_(float("nan"))                                   # what a discard leaves
+    attn_ops.refresh_derived_weights(row)
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+
+
 def test_step_guard_reads_its_packet_a_step_later_and_fails_closed():
     """The per-step packet (per-table max block id, sampled min, cross-rank digests) is read once it arrived,
     never waited for."""
@@ -656,6 +695,19 @@ def test_cache_page_limit_is_the_largest_cache_page_count():
     cfg = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
     groups = [[SimpleNamespace(layer_names=["a", "c"])], [SimpleNamespace(layer_names=["b"])]]
     assert cache_page_limit(cfg, groups) == 9 and cache_page_limit(cfg, []) is None
+
+
+def test_cache_key_changes_when_the_caches_are_allocated_again():
+    """vLLM's memory profile warms up on temporary caches first; the page bound follows the first cache layer's key."""
+    from isoexec.models.deepseek_v4_1_flash.engine_state import cache_key, cache_page_limit
+    context = {"a": SimpleNamespace(kv_cache=torch.tensor([])), "b": SimpleNamespace(kv_cache=torch.empty(128, 2))}
+    cfg = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
+    groups = [[SimpleNamespace(layer_names=["a", "b"])]]
+    profiled = cache_key(cfg, groups)
+    assert profiled == (context["b"].kv_cache.data_ptr(), 128) and cache_page_limit(cfg, groups) == 128
+    context["b"].kv_cache = torch.empty(40960, 2)
+    assert cache_key(cfg, groups) != profiled and cache_page_limit(cfg, groups) == 40960
+    assert cache_key(cfg, []) is None
 
 
 def test_small_fp32_root_gemm_pads_into_a_persistent_buffer_with_zero_tail(monkeypatch):

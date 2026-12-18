@@ -55,3 +55,16 @@ def test_sequence_parallel_is_a_request_for_isoexecs_own_layout():
                 {base + "tensor_model_parallel_size": 2, base + "transformer_config_kwargs.sequence_parallel": "yes"}
             ).trainer.policy.megatron_config
         )
+
+
+def test_mlp_chunks_for_training_is_passed_to_the_model():
+    base = "trainer.policy.megatron_config."
+    cfg = SkyRLTrainConfig.from_cli_overrides({base + "transformer_config_kwargs.mlp_chunks_for_training": 64})
+    validate_model_options(cfg.trainer.policy.megatron_config)
+    for bad in (0, "64", True):
+        with pytest.raises(ValueError, match="mlp_chunks_for_training"):
+            validate_model_options(
+                SkyRLTrainConfig.from_cli_overrides(
+                    {base + "transformer_config_kwargs.mlp_chunks_for_training": bad}
+                ).trainer.policy.megatron_config
+            )
