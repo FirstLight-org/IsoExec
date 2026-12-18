@@ -85,12 +85,38 @@ def gdn_stateful_core(core: BoundOp, *, site: str) -> Callable:
     stateful = getattr(integ, "gdn_core_stateful", None)
     if getattr(integ, "IMPL", None) != core.impl or stateful is None:
         raise ContextParallelBindingError(
-            f"{site}: GDN core {core.impl!r} ({package}) has no state hand-off. Contiguous context parallelism "
-            "runs the native recurrent composition (ISOEXEC_GDN_KERNEL=recurrent), whose rank r starts from the "
-            "fp32 state rank r-1 ended with; a chunk-aligned (CPR) hand-off would plug into the same "
-            "ops/gdn/cp.make_cp_gdn_core interface but is not implemented"
+            f"{site}: GDN core {core.impl!r} ({package}) has no state hand-off (gdn_core_stateful). Contiguous "
+            "context parallelism runs a core whose rank r starts from the state rank r-1 ended with: the native "
+            "recurrent composition (any cut) or the sm90 CPR core (chunk-aligned cuts)"
         )
     return stateful()
+
+
+def cp_cut_alignment(graph_module) -> int:
+    """The multiple every contiguous shard cut must fall at inside a sequence: the lcm of the GDN cores'
+    ``cut_alignment`` (CPR: 64, its chunk; the recurrent core: 1), 1 for a model without GDN.
+
+    The host pads to it (``integrations/verl/thd.contiguous_thd(cut_align=...)``): every sequence to a multiple
+    of ``lcm(tp*cp, align)`` and the stream to a multiple of ``cp * align``, so every rank starts at a multiple of
+    ``align`` and every sequence too. The GDN core refuses a plan that is not aligned (``ops/gdn/cp.py``)."""
+    import math
+
+    from isoexec.nn import GDN
+    from isoexec.nn.inspect import executed_modules
+    from isoexec.ops._resolve import integration, kernel_package
+
+    align = 1
+    for _site, module in executed_modules(graph_module):
+        if not isinstance(module, GDN):
+            continue
+        try:
+            stateful = getattr(integration(kernel_package("gdn", op="gdn.core", site="cp_cut_alignment")),
+                               "gdn_core_stateful", None)
+        except Exception:  # noqa: BLE001 - no package for this arch: no contiguous form, nothing to align
+            continue
+        if stateful is not None:
+            align = math.lcm(align, int(getattr(stateful(), "cut_alignment", 1)))
+    return align
 
 
 def _has(seam: str, op: str, attribute: str) -> bool:
@@ -107,7 +133,8 @@ def select_cp_layout(graph_module, *, cp: int, required: str | None = None) -> s
 
     ``"contiguous"`` (any degree, ``runtimes/context_parallel.py``) when every attention core has a
     varlen form with separate query/key boundaries (``trainer_core_qk``) and every GDN core a state
-    hand-off (``gdn_core_stateful``): today sm90. Otherwise ``"zigzag"`` at CP=2, the gathered / owner-tile
+    hand-off (``gdn_core_stateful``: the recurrent core, or CPR with chunk-aligned cuts, ``cp_cut_alignment``):
+    today sm90. Otherwise ``"zigzag"`` at CP=2, the gathered / owner-tile
     attention core and GDN's head-wise all-to-all (#190; the gqa_sm100 path). Any other degree is refused.
 
     ``required`` is the layout the HOST shards its packed rows with, when the host cannot follow the
@@ -193,6 +220,7 @@ __all__ = [
     "attention_core_qk",
     "bind_cp_attention",
     "bind_cp_gdn",
+    "cp_cut_alignment",
     "dist_transport_factory",
     "gdn_stateful_core",
     "select_cp_layout",

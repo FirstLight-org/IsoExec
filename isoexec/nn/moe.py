@@ -458,7 +458,16 @@ class MoE(Component):
                     f"owns whole leaves of the fixed tree)"
                 )
             n_leaves = fc2_leaves // etp
-            inner = _seams.bind_seam(base, site=f"{self.site}.experts", **{SEAM_N_LEAVES: n_leaves})
+            # FC1's input gradient at EP=1 (ETP is the TP group): a provider with the dgrad leaf tree finishes it
+            # over the group in FP32 and rounds once (``autograd._fc1_dgrad``), exactly as at EP>1, so the routed x
+            # takes no tp_copy (that would sum the already complete gradient again). A provider without it keeps
+            # tp_copy's tree over per-rank BF16 roots, which is not the unsharded tree (recorded as ``dgrad``).
+            # Decided by the provider alone, so identically on every rank.
+            leaf_dgrad = _seams.accepts_kw(base.fn, SEAM_DGRAD_GROUP)
+            seams_kw: dict[str, Any] = {SEAM_N_LEAVES: n_leaves}
+            if leaf_dgrad:
+                seams_kw[SEAM_DGRAD_GROUP] = placement.etp.group
+            inner = _seams.bind_seam(base, site=f"{self.site}.experts", **seams_kw)
             # A single rounded leaf can travel losslessly as bf16 when the kernel supports it.
             # Multi-leaf roots stay fp32; the owner widens compact leaves before the rank tree.
             compact_root = owner and n_leaves == 1 and getattr(base.fn, "supports_compact_root", False)
@@ -468,6 +477,7 @@ class MoE(Component):
                 group=placement.etp.group,
                 deferred=owner,
                 tp_copy=tp_copy,
+                x_tp_copy=not leaf_dgrad,
                 compact_root=compact_root,
             )
             self.slots.expert_mlp = BoundOp(
@@ -475,7 +485,8 @@ class MoE(Component):
                 base.impl,
                 base.version,
                 base.provider,
-                {**inner.inputs, "etp": etp, "fc2_leaves_local": n_leaves},
+                {**inner.inputs, "etp": etp, "fc2_leaves_local": n_leaves,
+                 "dgrad": "etp_leaf_tree_fp32" if leaf_dgrad else "tp_copy_bf16_roots"},
                 fn,
                 owns=base.owns,
             )

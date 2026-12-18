@@ -7,7 +7,7 @@
     bits whatever the NaN's payload (every bf16 / fp32 NaN pattern, both tree positions);
   * the kernel's arithmetic in local mode for simulated worlds W in {2, 4, 8} (production GEMM leaves/nodes and
     raw bit patterns) equals the barrier owner kernel / legacy tree, and with the fused epilogue equals the root
-    followed by ``norms_sm90`` add_rms_norm (and the TP=1 projection followed by it), for every recipe-v1 width,
+    followed by ``norms_sm90`` add_rms_norm (and the TP=1 projection followed by it), for every norms_sm90 RMS (recipe v2) width,
     bf16/fp32 gamma, plain/zero-centred, raw-bit residuals.
 
 Multi-rank (``--world N``, one GPU per rank): row-parallel sites through the Lamport protocol (one-shot and
@@ -260,7 +260,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                                         group=group, out_dtype=torch.bfloat16, handoff=handoff)
         if x is None:
             x = site(xs, ws, plan, K)
-        return owner.add_norm_deferred(x, r, g, EPS, norm_mode=nm, impl="sm90_add_rms_v1",
+        return owner.add_norm_deferred(x, r, g, EPS, norm_mode=nm, impl="sm90_add_rms_v2",
                                        unfused=lambda a, b, c, d: _add_rms(a, b, c, zc), handoff=handoff)
 
     def shard(x, w, K):
@@ -445,7 +445,7 @@ def worker(rank: int, world: int, port: int, args) -> None:
                                 out_dtype=torch.bfloat16, handoff=ho)
     checks += 1
     try:
-        owner.add_norm_deferred(ref.clone(), r, g, EPS, norm_mode=2, impl="sm90_add_rms_v1",
+        owner.add_norm_deferred(ref.clone(), r, g, EPS, norm_mode=2, impl="sm90_add_rms_v2",
                                 unfused=lambda a, b, c, d: _add_rms(a, b, c, True), handoff=ho)
         fails += 1
         print(f"[rank {rank}] FAIL handoff misuse did not raise", flush=True)

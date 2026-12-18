@@ -53,3 +53,56 @@ def test_a_source_serving_two_members_is_refused():
 
     with pytest.raises(ShardError, match="serves two members"):
         etp_route_order([[1, 1], [1, 1]], [[0, 2], [0, 3]])
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_route_index_tensors_match_the_reference_order_unpadded(seed):
+    """``etp_route_index`` (the dispatch's device path) == ``etp_route_order`` with slots in the unpadded gather;
+    skewed and empty members included."""
+    import random
+
+    import torch
+
+    from isoexec.ops.moe.expert_parallel import etp_route_index
+
+    rng = random.Random(seed)
+    etp, ep = rng.choice([(2, 2), (4, 2), (2, 4), (4, 8)])
+    sources = [[q + etp * j for j in range(ep)] for q in range(etp)]
+    rng.shuffle(sources)
+    recv = [[rng.choice([0, 0, 1, 7, 300]) for _ in range(ep)] for _ in range(etp)]
+    recv[0] = [rng.randint(1000, 5000) for _ in range(ep)]  # one hot member
+    if seed % 2:
+        recv[-1] = [0] * ep  # an empty member
+    positions, slots, total, nmax = etp_route_order(recv, sources)
+    pos, slot, total2, sizes = etp_route_index(recv, sources, torch.device("cpu"))
+    starts = [sum(sizes[:q]) for q in range(etp)]
+    assert total2 == total and sizes == [sum(r) for r in recv]
+    assert pos.tolist() == positions
+    assert slot.tolist() == [starts[s // nmax] + s % nmax for s in slots]
+
+
+def test_route_index_host_work_is_per_block(monkeypatch):
+    """A 35B-scale group (ETP4, EP8, 131072 routes, one hot member): what is built on the host and copied to the
+    device is three integers per (member, peer) block, whatever the route count."""
+    import torch
+
+    from isoexec.ops.moe import expert_parallel
+    from isoexec.ops.moe.expert_parallel import etp_route_index
+
+    etp, ep = 4, 8
+    sources = [[q + etp * j for j in range(ep)] for q in range(etp)]
+    built: list[int] = []
+    real = torch.tensor
+
+    def spy(data, *args, **kw):
+        t = real(data, *args, **kw)
+        built.append(t.numel())
+        return t
+
+    monkeypatch.setattr(expert_parallel.torch, "tensor", spy)
+    for routes in (64, 131072):
+        built.clear()
+        recv = [[routes // ep if q == 0 else 0 for _ in range(ep)] for q in range(etp)]
+        pos, slot, total, sizes = etp_route_index(recv, sources, torch.device("cpu"))
+        assert total == routes and pos.numel() == slot.numel() == routes and sizes == [routes, 0, 0, 0]
+        assert built == [3 * etp * ep], built

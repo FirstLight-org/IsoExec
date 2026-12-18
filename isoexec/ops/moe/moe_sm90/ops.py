@@ -394,7 +394,12 @@ def fc1_dgrad_leaves(di, gate_up, plan: GroupedPlan, *, leaves=8):
     operand dtype, then the adjacent FP32 tree (lower leaf on the left). An ETP rank holding gate and up rows
     ``r*I..(r+1)*I`` of the unsharded expert therefore computes the complete subtree of global leaves
     ``r*leaves..(r+1)*leaves-1``, and the cross-rank tree over those roots is the unsharded tree. The caller rounds
-    the root once. The operands are reordered leaf-major in one copy each so FC2's kernel runs them unchanged.
+    the root once. The operands are reordered leaf-major so FC2's kernel runs them unchanged.
+
+    The reordered weight is built ``DGRAD_WEIGHT_CHUNK_BYTES`` at a time over the output columns H (64-column
+    multiples): each output element is the same K chain whatever columns share its launch, so the chunks give the
+    unchunked bits, and the transient copy is bounded instead of the whole ``[E, H, 2I]`` (1 GiB for Qwen3.5-35B-A3B's
+    256 experts). The chunk count is a function of the weight's shape only.
     """
     _check(di, dtype=(torch.bfloat16, torch.float16), ndim=2)
     _check(gate_up, dtype=di.dtype, device=di.device, ndim=3, contiguous=False)
@@ -402,16 +407,47 @@ def fc1_dgrad_leaves(di, gate_up, plan: GroupedPlan, *, leaves=8):
     experts, k2w, hidden = gate_up.shape
     if k2 != k2w or k2 % (2 * leaves):
         raise ValueError(f"dgrad: d_gate_up width {k2} does not match gate_up {k2w} in {leaves} leaves")
-    return _gemm(*leaf_major_operands(di, gate_up, leaves), plan, leaves, False)
+    di_leaf = leaf_major_di(di, leaves)
+    cols = dgrad_chunk_columns(experts, k2, hidden, gate_up.element_size())
+    if cols >= hidden:
+        return _gemm(di_leaf, leaf_major_weight(gate_up, leaves), plan, leaves, False)
+    out = torch.empty((rows, hidden), device=di.device, dtype=torch.float32)
+    for n0 in range(0, hidden, cols):
+        n1 = min(hidden, n0 + cols)
+        out[:, n0:n1].copy_(_gemm(di_leaf, leaf_major_weight(gate_up[:, :, n0:n1], leaves), plan, leaves, False))
+    return out
+
+
+#: Upper bound of the leaf-major weight copy one ``fc1_dgrad_leaves`` launch materialises (speed/memory only).
+DGRAD_WEIGHT_CHUNK_BYTES = 256 << 20
+
+
+def dgrad_chunk_columns(experts: int, k2: int, hidden: int, element_size: int) -> int:
+    """Output columns per launch: all of H when the whole copy fits the bound (or H is not a multiple of 64),
+    else the largest multiple of 64 whose copy does."""
+    per_col = experts * k2 * element_size
+    if hidden % 64 or per_col * hidden <= DGRAD_WEIGHT_CHUNK_BYTES:
+        return hidden
+    return max(64, DGRAD_WEIGHT_CHUNK_BYTES // per_col // 64 * 64)
+
+
+def leaf_major_di(di, leaves):
+    """``di`` with K reordered leaf-major (gate cols of leaf 0, up cols of leaf 0, gate cols of leaf 1, ...)."""
+    rows, k2 = di.shape
+    width = k2 // (2 * leaves)
+    # contiguous(): at one leaf the permutation is a plain transpose, which reshape returns as a strided view
+    return di.reshape(rows, 2, leaves, width).transpose(1, 2).reshape(rows, k2).contiguous()
+
+
+def leaf_major_weight(gate_up, leaves):
+    """``gate_up [E, 2I, N]`` (any N-column slice) transposed to ``[E, N, 2I]`` with K leaf-major, contiguous."""
+    experts, k2, hidden = gate_up.shape
+    width = k2 // (2 * leaves)
+    w_leaf = gate_up.reshape(experts, 2, leaves, width, hidden).permute(0, 4, 2, 1, 3).reshape(experts, hidden, k2)
+    return w_leaf.contiguous()
 
 
 def leaf_major_operands(di, gate_up, leaves):
     """``(di', w')`` with K reordered leaf-major (gate rows of leaf 0, up rows of leaf 0, gate rows of leaf 1, ...)
     and the weight transposed to ``[E, H, 2I]`` (K contiguous), so ``di' @ w'[e].T == di @ gate_up[e]``."""
-    rows, k2 = di.shape
-    experts, _, hidden = gate_up.shape
-    width = k2 // (2 * leaves)
-    di_leaf = di.reshape(rows, 2, leaves, width).transpose(1, 2).reshape(rows, k2).contiguous()
-    # contiguous(): at one leaf the permutation is a plain transpose, which reshape returns as a strided view
-    w_leaf = gate_up.reshape(experts, 2, leaves, width, hidden).permute(0, 4, 2, 1, 3).reshape(experts, hidden, k2)
-    return di_leaf, w_leaf.contiguous()
+    return leaf_major_di(di, leaves), leaf_major_weight(gate_up, leaves)

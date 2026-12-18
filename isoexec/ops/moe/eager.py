@@ -16,64 +16,54 @@ from isoexec.ops.collectives.trainer import _identity, row_parallel_trainer
 from isoexec.ops.mm.trainer import mm_trainer
 
 
-#: Rows up to which the no-grad router takes the narrow launch geometry of the same kernel.
-ROUTER_NARROW_ROWS = 1024
+class _RouteScoreBF16A(torch.autograd.Function):
+    """``x.float() @ w.T`` for a BF16 ``x``, with the provider handed ``x`` itself (its BF16-A kernel: the bits of
+    the FP32 GEMM on ``x.float()``, without the FP32 copy of the hidden state and without the partial products
+    that are zero for a BF16 value).
+
+    The backward is the one autograd derives for ``torch.mm(x.float(), w.t())``, call for call (``mm``'s
+    ``grad @ mat2.T`` and, for a transposed-contiguous ``mat2``, ``(grad.T @ mat1).T``; then the cast's
+    ``grad.to(x.dtype)``), so both gradients keep their bits (``tests/router_modes_gpu.py``)."""
+
+    @staticmethod
+    def forward(ctx, x, w):  # noqa: D102
+        from isoexec.ops.mm import mm_batch_invariant as V
+
+        ctx.save_for_backward(x, w)
+        return V.matmul_persistent(x, w.t())
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):  # noqa: D102
+        x, w = ctx.saved_tensors
+        gx = torch.mm(grad, w).to(x.dtype) if ctx.needs_input_grad[0] else None
+        gw = torch.mm(grad.t(), x.to(torch.float32)) if ctx.needs_input_grad[1] else None
+        return gx, gw
 
 
 def route_score_fp32(x: torch.Tensor, router_w: torch.Tensor) -> torch.Tensor:
-    """Compute router scores with the trainer's deterministic FP32 GEMM, preserving autograd.
+    """Router scores ``x.float() @ router_w.float().T`` through the installed ``matmul_persistent`` provider,
+    preserving autograd.
 
-    Without grad on SM90, where aten::mm is the batch-invariant persistent kernel, small batches launch that same
-    kernel with a narrower tile (``FP32_NARROW_CONFIG``): same K chain per element, same bits, more SMs.
+    One implementation for every caller and every autograd mode: the engine (no grad / inference mode), the
+    trainer's scoring forward (no grad), its update forward (grad) and an activation-checkpoint recompute all
+    reach the same installed provider with the same operands, so they score the same bits and select the same
+    experts. Nothing here may branch on ``torch.is_grad_enabled()``, the batch size or an operand's address: a
+    no-grad fast path that bypasses the installed provider (the stock persistent kernel, or a BF16-A ``tl.dot``)
+    scores in TF32 while the grad path runs the FP32 x3 program, and changes top-k membership between
+    rollout and update (``moe_sm90/tests/test_router_geometry_gpu.py``).
+
+    The one branch is on the install and the operand dtype, the same in every mode: a provider that declares
+    ``_isoexec_fp32_bf16_a`` (sm90 ``fp32_tiles``) takes a BF16 ``x`` as it is and computes the FP32 GEMM of its
+    exact values, bit for bit the ``torch.mm`` below, without materialising ``x.float()``.
     """
+    from isoexec.ops.mm import mm_batch_invariant as V
+
     w = router_w.to(torch.float32)
-    if (not torch.is_grad_enabled() and x.is_cuda and x.dtype == torch.bfloat16 and x.dim() == 2
-            and x.size(0) > ROUTER_BF16A_ROWS and x.stride(1) == 1 and torch.cuda.get_device_capability(x.device) == (9, 0)
-            and _persistent_mm_installed()):
-        # The exact BF16->FP32 widening in registers instead of a materialised [T, H] FP32 copy: same
-        # operand values into the same TF32 chain (isoexec/ops/moe/router_score.py).
-        from isoexec.ops.moe.router_score import router_score_bf16a
-
-        return router_score_bf16a(x, w.contiguous(), router_config(x.size(0), w.size(0)))
-    a = x.to(torch.float32).contiguous()
-    if (not torch.is_grad_enabled() and a.is_cuda
-            and torch.cuda.get_device_capability(a.device) == (9, 0) and _persistent_mm_installed()):
-        from isoexec.ops.mm import mm_batch_invariant as V
-
-        # The persistent kernel itself: install_mm_sm90 wraps V.matmul_persistent (bf16 only; fp32 falls through).
-        stock = getattr(V, "_isoexec_stock_matmul_persistent", V.matmul_persistent)
-        return stock(a, w.t(), config=router_config(a.size(0), w.size(0)))
-    return torch.mm(a, w.t())
-
-
-# Above this many rows the in-register widening beats the cast + persistent kernel (H100: 4096 rows 23 vs
-# 48 us of kernels; at 512 rows 17 vs 14 us, where the non-persistent tile loop costs more than the copy).
-ROUTER_BF16A_ROWS = 1024
-
-
-def router_config(m: int, n: int) -> dict:
-    """Launch geometry of the no-grad FP32 router product on SM90 (measured on H100 for N = 256 experts).
-
-    Geometry only: every element is the same chain of TF32 k8 WGMMA atoms in ascending K from a zero
-    accumulator, whatever BLOCK_M/N/K and stages (``tests/test_router_geometry_gpu.py``), so all of these have the
-    bits of the trainer's default geometry."""
-    base = {"GROUP_SIZE_M": 8, "num_stages": 4, "num_warps": 4, "BLOCK_SIZE_M": 64, "BLOCK_SIZE_K": 64}
-    if m <= 256:
-        return {**base, "BLOCK_SIZE_N": 8}
-    if m <= 512:
-        return {**base, "BLOCK_SIZE_N": 16}
-    if m <= ROUTER_NARROW_ROWS:
-        return {**base, "BLOCK_SIZE_N": 64}
-    if m <= 12288:
-        return {**base, "BLOCK_SIZE_N": 128}
-    return {**base, "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32, "num_warps": 8}
-
-
-def _persistent_mm_installed() -> bool:
-    """Whether aten::mm is served by the vendored persistent kernel (the MoE invariance install)."""
-    from isoexec.ops.moe.moe_sm90 import moe_batch_invariant
-
-    return moe_batch_invariant._matmul_invariance_lib is not None
+    if (x.dtype is torch.bfloat16 and x.dim() == 2 and x.is_cuda
+            and getattr(V.matmul_persistent, "_isoexec_fp32_bf16_a", False)):
+        return _RouteScoreBF16A.apply(x.contiguous(), w)
+    return torch.mm(x.to(torch.float32).contiguous(), w.t())
 
 
 def chain_sum_by_id_torch(ex: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
@@ -86,7 +76,7 @@ def chain_sum_by_id_torch(ex: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
 
 
 class _ChainSumById(torch.autograd.Function):
-    """The id-ordered chain sum. Forward: one fused kernel on SM90 CUDA (``moe_router_o2_kernel.chain_sum_by_id``),
+    """The id-ordered chain sum. Forward: one fused kernel on CUDA (``moe_router_o2_kernel.chain_sum_by_id``),
     else the torch chain; both are the same IEEE additions in the same order. Backward: d s / d ex_j = 1, the
     incoming gradient broadcast over the k terms (what ``torch.sum``'s backward gives)."""
 

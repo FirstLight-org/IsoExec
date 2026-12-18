@@ -140,9 +140,9 @@ class _ETPGatherRows(torch.autograd.Function):
     rows is the exact adjoint and moves no addition."""
 
     @staticmethod
-    def forward(ctx, rows, nmax, order, mine, group):  # type: ignore[override]
+    def forward(ctx, rows, sizes, order, mine, group):  # type: ignore[override]
         ctx.save_for_backward(mine)
-        return _gather_padded(rows, nmax, group).index_select(0, order)
+        return _gather_members(rows, sizes, group).index_select(0, order)
 
     @staticmethod
     def backward(ctx, g):  # type: ignore[override]
@@ -156,32 +156,35 @@ class _ETPReduceRows(torch.autograd.Function):
     receiver), so each member's partial receives the gradient of the complete sum. Bytes only besides the tree."""
 
     @staticmethod
-    def forward(ctx, partial, mine, positions, slots, nmax, group):  # type: ignore[override]
+    def forward(ctx, partial, mine, positions, slots, sizes, group):  # type: ignore[override]
         from isoexec.ops.collectives.pik.allreduce import tree_all_reduce
 
         ctx.save_for_backward(positions, slots)
-        ctx.nmax, ctx.group, ctx.n = nmax, group, int(partial.shape[0])
+        ctx.sizes, ctx.group, ctx.n = sizes, group, int(partial.shape[0])
         # index_select copies out of the (possibly borrowed symmetric) reduction buffer.
         return tree_all_reduce(partial.contiguous(), group=group).index_select(0, mine)
 
     @staticmethod
     def backward(ctx, g):  # type: ignore[override]
         positions, slots = ctx.saved_tensors
-        gathered = _gather_padded(g, ctx.nmax, ctx.group)
+        gathered = _gather_members(g, ctx.sizes, ctx.group)
         full = g.new_empty(ctx.n, g.shape[1]).index_copy_(0, positions, gathered.index_select(0, slots))
         return full, None, None, None, None, None
 
 
-def _gather_padded(rows: torch.Tensor, nmax: int, group) -> torch.Tensor:
-    """Every member's rows in member order, each padded to ``nmax`` (padding is never read)."""
+def _gather_members(rows: torch.Tensor, sizes: list[int], group) -> torch.Tensor:
+    """Every member's rows in member order, concatenated without padding (member ``q`` holds ``sizes[q]`` rows; the
+    sizes are known on every member). A skewed group moves and holds its ``sum(sizes)`` rows, not
+    ``ETP * max(sizes)``."""
     import torch.distributed as dist
 
-    n = int(rows.shape[0])
-    pad = rows.new_empty((nmax,) + tuple(rows.shape[1:]))
-    if n:
-        pad[:n].copy_(rows)
-    out = rows.new_empty((dist.get_world_size(group) * nmax,) + tuple(rows.shape[1:]))
-    dist.all_gather_into_tensor(out, pad.contiguous(), group=group)
+    if int(rows.shape[0]) != sizes[dist.get_rank(group)]:
+        raise ShardError(f"ETP gather: {int(rows.shape[0])} rows but the group expects {sizes}")
+    out = rows.new_empty((sum(sizes),) + tuple(rows.shape[1:]))
+    if len(set(sizes)) == 1:
+        dist.all_gather_into_tensor(out, rows.contiguous(), group=group)
+    else:
+        dist.all_gather(list(out.split(sizes)), rows.contiguous(), group=group)
     return out
 
 
@@ -214,24 +217,53 @@ def etp_route_order(recv: list[list[int]], sources: list[list[int]]) -> tuple[li
     return positions, slots, at, nmax
 
 
+def etp_route_index(recv: list[list[int]], sources: list[list[int]], device) -> tuple[torch.Tensor, torch.Tensor, int,
+                                                                                  list[int]]:
+    """``etp_route_order`` as device tensors, with slots in the unpadded gather (``_gather_members``): member ``q``'s
+    ``i``-th row is route ``positions[k]`` and gathered slot ``sum(sizes[:q]) + i``. Host work and the host->device
+    copy are per (member, peer) block, never per route. Returns ``(positions, slots, total, sizes)``."""
+    blocks = sorted((sources[q][j], q, j) for q in range(len(recv)) for j in range(len(recv[q])))
+    if len({b[0] for b in blocks}) != len(blocks):
+        raise ShardError(f"ETP route order: a source rank serves two members of one expert-tensor group: {sources}")
+    start: dict[tuple[int, int], int] = {}
+    at = 0
+    for _, q, j in blocks:
+        start[q, j] = at
+        at += recv[q][j]
+    sizes = [sum(row) for row in recv]
+    counts, starts, slot0 = [], [], []
+    base = 0
+    for q, row in enumerate(recv):
+        i = 0
+        for j, c in enumerate(row):
+            counts.append(c)
+            starts.append(start[q, j])
+            slot0.append(base + i)
+            i += c
+        base += sizes[q]
+    meta = torch.tensor([counts, starts, slot0], dtype=torch.int64).to(device, non_blocking=True)
+    c, st, s0 = meta[0], meta[1], meta[2]
+    block = torch.repeat_interleave(torch.arange(len(counts), device=device), c, output_size=at)
+    within = torch.arange(at, device=device) - (torch.cumsum(c, 0) - c).index_select(0, block)
+    return st.index_select(0, block) + within, s0.index_select(0, block) + within, at, sizes
+
+
 def _etp_owner_rows(inner, r_rows, r_exp, r_prb, gate_up, down, *, recv, sources, etp_rank, etp_group, kw):
     """FP32 expert rows, weighted after the complete FC2 tree, for the routes this rank received, in receive order.
 
     Every member of the owner's expert-tensor group computes its leaves of every route the group received (the
     gathered batch), the FC2 tree finishes over the group (``_ETPReduceRows``), and the routing weight is applied to
     the complete root as the single-rank FC2 epilogue does: ``round(round(root) * round(p))`` widened."""
-    positions, slots, total, nmax = etp_route_order(recv, sources)
     dev, H = r_rows.device, int(r_rows.shape[1])
-    if not total:
+    if not sum(map(sum, recv)):
         # An idle group still enters the return and both dispatch backward collectives.
         return r_rows.to(torch.float32) + r_prb.to(torch.float32)
-    pos = torch.tensor(positions, dtype=torch.int64, device=dev)
-    slot = torch.tensor(slots, dtype=torch.int64, device=dev)
+    pos, slot, total, sizes = etp_route_index(recv, sources, dev)
     order = torch.empty_like(pos).index_copy_(0, pos, slot)
-    lo = sum(sum(row) for row in recv[:etp_rank])
-    mine = pos[lo:lo + sum(recv[etp_rank])]
-    x_all = _ETPGatherRows.apply(r_rows, nmax, order, mine, etp_group)
-    e_all = _gather_padded(r_exp.to(torch.int32), nmax, etp_group).index_select(0, order)
+    lo = sum(sizes[:etp_rank])
+    mine = pos[lo:lo + sizes[etp_rank]]
+    x_all = _ETPGatherRows.apply(r_rows, sizes, order, mine, etp_group)
+    e_all = _gather_members(r_exp.to(torch.int32), sizes, etp_group).index_select(0, order)
     ones = torch.ones(total, 1, dtype=torch.float32, device=dev)  # read by neither FC1 nor the deferred FC2
     got: ExpertOutputs = inner(x_all, RoutingResult(e_all.view(total, 1), ones, None), gate_up, down,
                                **{**kw, "weight_after_fc2": True, "defer_weight_after_fc2": True})
@@ -239,7 +271,7 @@ def _etp_owner_rows(inner, r_rows, r_exp, r_prb, gate_up, down, *, recv, sources
         raise ShardError("moe.expert_mlp at EP>1, ETP>1 needs the permuted-rows layout with its row permutation")
     rows = got.rows if got.rows.dtype == torch.float32 else got.rows.to(torch.float32)
     partial = rows.new_empty(total, H).index_copy_(0, got.extra.long(), rows)
-    root = _ETPReduceRows.apply(partial, mine, pos, slot, nmax, etp_group)
+    root = _ETPReduceRows.apply(partial, mine, pos, slot, sizes, etp_group)
     return (root.to(r_rows.dtype) * r_prb.to(r_rows.dtype)).float()
 
 
@@ -324,6 +356,7 @@ def expert_reduce(
     group,
     deferred: bool = False,
     tp_copy: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    x_tp_copy: bool = True,
     compact_root: bool = False,
 ) -> Callable[..., ExpertOutputs]:
     """Combine FP32 expert partials with the fixed ETP tree before the ordered expert fold.
@@ -331,6 +364,9 @@ def expert_reduce(
     ``inner`` is the single-rank ``moe.expert_mlp`` callable with its ``n_leaves`` seam already
     bound: the leaf count is the caller's, because it is the placement's leaf plan divided by the
     degree, and a value this function re-derived would be a second copy of it.
+
+    ``x_tp_copy=False`` when ``inner`` has its ``dgrad_group`` seam bound: its backward already returns the
+    complete FC1 input gradient (FP32 tree over the group, one rounding), so ``x`` must not be summed again.
     """
 
     def reduce(rows: torch.Tensor) -> torch.Tensor:
@@ -344,8 +380,9 @@ def expert_reduce(
     def f(x, routing, gate_up, down, **kw) -> ExpertOutputs:
         weight_after_fc2 = bool(kw.get("weight_after_fc2", False))
         if tp_copy is not None:
-            # Sum the expert FC1's partial input gradients across its ETP group.
-            x = tp_copy(x)
+            if x_tp_copy:
+                # Sum the expert FC1's partial input gradients across its ETP group.
+                x = tp_copy(x)
             if not weight_after_fc2:
                 routing = RoutingResult(routing.indices, tp_copy(routing.probs), routing.scores_full)
         if weight_after_fc2:
@@ -697,6 +734,7 @@ __all__ = [
     "ep_routing_census_state",
     "expert_dispatch",
     "expert_reduce",
+    "etp_route_index",
     "etp_route_order",
     "set_engine_token_bound",
     "token_shard",

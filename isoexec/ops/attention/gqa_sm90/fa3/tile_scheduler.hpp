@@ -29,6 +29,7 @@ struct TileSchedulerArguments {
     int const* const varlen_batch_idx_ptr = nullptr;
     // int const* const num_n_blocks_ptr = nullptr;
     int const* const num_nheads_in_l2_ptr = nullptr;
+    int const* const seg_tile_list = nullptr;  // IsoExec: the prepare kernel's LPT tile list (flash.h)
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -519,6 +520,7 @@ public:
         int const* const varlen_batch_idx_ptr;
         // int const* const num_n_blocks_ptr;
         int const* const num_nheads_in_l2_ptr;
+        int const* const seg_tile_list;
     };
 
     static Params
@@ -541,7 +543,8 @@ public:
                 args.num_m_blocks_ptr,
                 args.varlen_batch_idx_ptr,
                 // aras.num_n_blocks_ptr,
-                args.num_nheads_in_l2_ptr};
+                args.num_nheads_in_l2_ptr,
+                args.seg_tile_list};
     }
 
     static dim3
@@ -595,6 +598,18 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     tile_idx_to_work_tile(Params const& params, int next_tile_idx, WorkTileInfo const& current_work) const {
+        if constexpr (Split && Prepared) {
+            // IsoExec: the prepare kernel's tile list (longest KV work first). Every tile is m-block 0 of a
+            // decode-like sequence; the set of tiles is the walk's below, only their order differs.
+            if (params.seg_tile_list != nullptr) {
+                int const n_tiles = params.seg_tile_list[0];
+                if (n_tiles >= 0) {
+                    if (next_tile_idx >= n_tiles) { return {next_tile_idx, 0, 0, params.num_batch}; }
+                    int2 const e = reinterpret_cast<int2 const*>(params.seg_tile_list + 2)[next_tile_idx];
+                    return {0, 0, e.y, e.x};
+                }
+            }
+        }
         int lane = threadIdx.x % cutlass::NumThreadsPerWarp;
         auto get_num_m_blocks = [&] (int bidb_start) {
             int batch_idx = lane + bidb_start;

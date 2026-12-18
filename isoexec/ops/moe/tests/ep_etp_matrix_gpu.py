@@ -24,16 +24,27 @@ Modes (each writes ``<out>/<name>/rank<r>.pt``):
 
 * ``ref``      -- 1 process: per data shard, and per concatenated shard range a layout's expert-DP replica serves.
 * ``layout``   -- ``torchrun --nproc-per-node N ep_etp_matrix_gpu.py layout NAME OUT`` (one GPU per rank, NCCL).
-* ``compare``  -- ``python ep_etp_matrix_gpu.py compare OUT``: one line per layout and a summary.
-* ``suite``    -- ``python ep_etp_matrix_gpu.py suite OUT``: ref, every layout that fits the visible GPUs, compare;
-                  exit 0 iff all that ran passed.
+* ``compare``  -- ``python ep_etp_matrix_gpu.py compare OUT [NAME ...]``: one line per layout and a summary. The
+                  layouts judged are NAME... or else the executed list of ``OUT/manifest.json``; an empty list, a
+                  listed layout without all its rank files, or any file whose provenance (commit, worktree diff,
+                  config digest, device, run id) differs from this checkout and the reference fails.
+* ``suite``    -- ``python ep_etp_matrix_gpu.py suite OUT [NAME ...]``: a fresh run id, ref, every named layout (all
+                  of ``LAYOUTS`` by default), compare; exit 0 iff every one of them ran and passed. A layout that
+                  needs more GPUs than are visible fails the suite; nothing from an earlier run in OUT is reused.
+
+EP=1 layouts (ETP = TP, the TP group): the routed region's input gradient is the 1-GPU one only if FC1's input
+gradient leaf tree finishes over the group in FP32 before its one rounding (``nn.MoE._install_expert_parallel``).
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import subprocess
 import sys
 import traceback
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,7 +75,37 @@ LAYOUTS: dict[str, tuple[int, int, int, int, int, bool, str | None]] = {
     "t_tp2_dp4_ep2_etp4": (8, 2, 1, 2, 4, False, "t_tp2_dp4_ep2_etp1"),           # ETP4 > TP2
     "t_tp2_dp4_ep4_etp2_sp": (8, 2, 1, 4, 2, True, None),                         # EP4 x ETP2
     "t_tp1_dp8_ep2_etp2": (8, 1, 1, 2, 2, False, None),                           # expert DP 2
+    # EP=1: ETP is TP (the TP group), the routed fc1 input gradient finishes its leaf tree over it
+    "t_tp2_ep1_etp2": (2, 2, 1, 1, 2, False, None),
+    "t_tp2_ep1_etp2_sp": (2, 2, 1, 1, 2, True, None),
+    "t_tp4_ep1_etp4_sp": (4, 4, 1, 1, 4, True, None),
 }
+
+RUN_ID_ENV = "ISOEXEC_EP_ETP_RUN_ID"
+
+
+# ------------------------------------------------------------------------------------------ provenance
+def provenance() -> dict:
+    """What a result was computed by: commit, digest of the uncommitted diff, the matrix config, the device."""
+    root = Path(__file__).resolve().parent
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, check=True).stdout
+
+    try:
+        commit, diff = git("rev-parse", "HEAD").strip(), git("diff", "HEAD")
+    except (OSError, subprocess.CalledProcessError):
+        # Not a git checkout (an installed package): bind to the bytes of the sources instead.
+        pkg = Path(__file__).resolve().parents[3]
+        commit, diff = "no-git", "".join(hashlib.sha256(f.read_bytes()).hexdigest()
+                                         for f in sorted(pkg.rglob("*.py")) if "__pycache__" not in f.parts)
+    config = repr((EXPERTS, TOP_K, STEPS, MAX_SHARDS, sorted(LAYOUTS.items()), sorted(base.text_config().items()),
+                   os.environ.get("ISOEXEC_PIK_LEAVES"), os.environ.get("ISOEXEC_PIK_LEAF_DTYPE")))
+    dev = torch.cuda.get_device_name() if torch.cuda.is_available() else None
+    return {"commit": commit,
+            "diff": hashlib.sha256(diff.encode()).hexdigest()[:16],
+            "config": hashlib.sha256(config.encode()).hexdigest()[:16], "device": dev,
+            "run_id": os.environ.get(RUN_ID_ENV)}
 
 
 # ------------------------------------------------------------------------------------------------ mesh
@@ -118,7 +159,10 @@ def placement_for(groups: dict, coords: dict, spec):
     world, tp, cp, ep, etp, sp = spec[:6]
     one = Axis(1, 0, None)
     ax = lambda kind, n: Axis(n, coords[kind], groups[kind]) if n > 1 else one  # noqa: E731
-    return Placement(tp=ax("tp", tp), ep=ax("ep", ep), dp=one, pp=one, etp=ax("etp", etp), cp=one, side="trainer",
+    if ep == 1 and etp > 1:
+        assert etp == tp, "at EP=1 the trainer's ETP is TP (runtimes/megatron/_binding.placement_from_groups)"
+    etp_axis = ax("tp", tp) if ep == 1 else ax("etp", etp)
+    return Placement(tp=ax("tp", tp), ep=ax("ep", ep), dp=one, pp=one, etp=etp_axis, cp=one, side="trainer",
                      leaves=_num_leaves(), leaf_dtype="bf16" if _leaf_dtype() == torch.bfloat16 else "fp32", sp=sp)
 
 
@@ -186,7 +230,7 @@ def run_reference(out: Path) -> None:
 
     base.install("trainer")
     H = base.text_config()["hidden_size"]
-    record: dict = {"shards": {}, "ranges": {}}
+    record: dict = {"shards": {}, "ranges": {}, "provenance": provenance()}
     ranges = sorted({r for spec in LAYOUTS.values() for r in (replica_ranges(spec) or ())})
     for shared in (True, False):
         tag = "full" if shared else "routed"
@@ -224,10 +268,14 @@ def weight_stream(module, groups: dict, placement, dev) -> dict:
 
     root = torch.nn.Module()
     root.add_module("mlp", module)
-    for p in module.experts.parameters():
-        p.allreduce = False  # Megatron's EP-held mark (runtimes/megatron/_binding.set_expert_parallel_attributes)
+    if placement.ep.size > 1:
+        # Megatron's EP-held mark, set only at EP>1 (runtimes/megatron/_binding.set_expert_parallel_attributes). At
+        # EP=1 the experts are plain ETP(=TP)-sharded tensors and stream through the TP gather like every other one.
+        for p in module.experts.parameters():
+            p.allreduce = False
     pg = lambda kind, axis: groups[kind] if axis.size > 1 else _One()  # noqa: E731
     source = object.__new__(IsoExecWeightSource)
+    source._verify = False
     source._module = root
     source._groups = SimpleNamespace(tp=pg("tp", placement.tp), pp=_One(), ep=pg("ep", placement.ep),
                                      expt_tp=pg("etp", placement.etp))
@@ -290,7 +338,7 @@ def run_layout(name: str, out: Path) -> None:
         dist.all_gather(parts, t.contiguous(), group=groups["tp"])
         return torch.cat(parts)
 
-    record: dict = {"spec": spec, **coords}
+    record: dict = {"spec": spec, **coords, "provenance": provenance()}
     for shared in (True, False):
         tag = "full" if shared else "routed"
         module = build(placement, dev, shared=shared)
@@ -335,21 +383,57 @@ def _full_expert(ranks: list[dict], tag: str, e: int, role: str, replica: int, e
     return torch.cat([torch.zeros_like(some) if p is None else p for p in parts], dim=ROLES[role])
 
 
-def compare(out: Path) -> int:
+def _provenance_problem(got: dict | None, want: dict) -> str | None:
+    if got is None:
+        return "no provenance"
+    bad = [k for k in ("commit", "diff", "config", "device", "run_id") if got.get(k) != want.get(k)]
+    return None if not bad else "stale: " + ", ".join(f"{k} {got.get(k)} != {want.get(k)}" for k in bad)
+
+
+def compare(out: Path, names: list[str] | None = None) -> int:
+    """Judge exactly the expected layouts (``names``, else the manifest's executed list); every one must be present,
+    complete, from this checkout and this run, and pass. Returns the failure count (>= 1 for an empty list)."""
+    manifest = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").exists() else None
+    expected = list(names) if names else (manifest or {}).get("layouts")
+    unknown = [n for n in expected or () if n not in LAYOUTS]
+    if not expected or unknown:
+        print(f"[EP-ETP] FAIL: no layouts to judge (names {names}, manifest {manifest is not None}, "
+              f"unknown {unknown})", flush=True)
+        return 1
+    if not (out / "ref" / "rank0.pt").exists():
+        print("[EP-ETP] FAIL: no reference", flush=True)
+        return 1
     ref = torch.load(out / "ref" / "rank0.pt", weights_only=False)
+    here = provenance()
+    # ``bound`` is what every file of this run must carry; the judging loop has its own ``want`` (the 1-GPU values).
+    bound = {**here, "device": (ref.get("provenance") or {}).get("device"),
+             "run_id": (manifest or {}).get("run_id", (ref.get("provenance") or {}).get("run_id"))}
+    stale = _provenance_problem(ref.get("provenance"), bound)
+    if stale:
+        print(f"[EP-ETP] FAIL: reference {stale}", flush=True)
+        return 1
     shards, ranges = ref["shards"], ref["ranges"]
     failures, summary = 0, []
     loaded: dict[str, list[dict]] = {}
-    for name, spec in LAYOUTS.items():
-        world = spec[0]
+    for name in expected:
+        world = LAYOUTS[name][0]
         files = sorted((out / name).glob("rank*.pt")) if (out / name).is_dir() else []
-        if len(files) == world:
-            loaded[name] = [torch.load(f, weights_only=False) for f in files]
-    for name, spec in LAYOUTS.items():
+        if [f.name for f in files] != sorted(f"rank{r}.pt" for r in range(world)):
+            print(f"[EP-ETP] {name}: FAIL missing or incomplete ({len(files)}/{world} rank files)", flush=True)
+            failures += 1
+            summary.append((name, "FAIL"))
+            continue
+        recs = [torch.load(f, weights_only=False) for f in files]
+        stale = next((p for p in (_provenance_problem(r.get("provenance"), bound) for r in recs) if p), None)
+        if stale:
+            print(f"[EP-ETP] {name}: FAIL {stale}", flush=True)
+            failures += 1
+            summary.append((name, "FAIL"))
+            continue
+        loaded[name] = recs
+    for name in expected:
+        spec = LAYOUTS[name]
         if name not in loaded:
-            if (out / name).is_dir():
-                print(f"[EP-ETP] {name}: FAIL incomplete")
-                failures += 1
             continue
         world, tp, cp, ep, etp, sp, sibling = spec
         ranks = loaded[name]
@@ -413,6 +497,8 @@ def compare(out: Path) -> int:
                         else:
                             problems.append(f"replica{b} {tag} expert {e} {role} grad: {_diff(got, w)}")
         # ETP>1 against ETP=1 at the same mesh, full layer: dx and every dense parameter gradient.
+        if sibling is not None and sibling not in loaded:
+            problems.append(f"sibling {sibling} not judged in this run")
         if sibling is not None and sibling in loaded:
             sib = loaded[sibling]
             for r, rec in enumerate(ranks):
@@ -439,27 +525,48 @@ def compare(out: Path) -> int:
               f"stream={counts['stream']} | full-layer dx==1GPU on {counts['full_dx_vs_1gpu']}/"
               f"{counts['full_dx_total']} ranks{detail}", flush=True)
         summary.append((name, status))
-    print(f"[EP-ETP] {sum(s == 'PASS' for _, s in summary)}/{len(summary)} layouts PASS", flush=True)
-    return failures
+    passed = sum(s == "PASS" for _, s in summary)
+    print(f"[EP-ETP] {passed}/{len(expected)} layouts PASS (commit {here['commit'][:12]} diff {here['diff']} "
+          f"config {here['config']} device {bound['device']} run {bound['run_id']}; judged {expected})", flush=True)
+    return failures + (passed != len(expected) and not failures)
 
 
 # ----------------------------------------------------------------------------------------------- suite
 def run_suite(out: Path, names: list[str] | None = None) -> int:
-    import subprocess
+    import shutil
 
+    selected = list(names) if names else list(LAYOUTS)
+    unknown = [n for n in selected if n not in LAYOUTS]
+    if unknown or not selected:
+        print(f"[EP-ETP] FAIL: unknown or empty layout list {unknown or selected}", flush=True)
+        return 1
+    # Sibling layouts run with their ETP>1 layout so the vs_etp1 check is never silently skipped.
+    for n in list(selected):
+        sib = LAYOUTS[n][6]
+        if sib is not None and sib not in selected:
+            selected.append(sib)
     out.mkdir(parents=True, exist_ok=True)
+    for stale in ["ref", "manifest.json", *LAYOUTS]:  # nothing from an earlier run is reused
+        path = out / stale
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+    run_id = uuid.uuid4().hex[:12]
+    os.environ[RUN_ID_ENV] = run_id
+    (out / "manifest.json").write_text(json.dumps({"run_id": run_id, "layouts": selected,
+                                                   "provenance": provenance()}, indent=1))
     visible = [d for d in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if d] or \
         [str(i) for i in range(torch.cuda.device_count())]
     me = str(Path(__file__).resolve())
     failures = 0
-    if not (out / "ref" / "rank0.pt").exists():
-        env0 = dict(os.environ, CUDA_VISIBLE_DEVICES=visible[0])
-        failures += subprocess.run([sys.executable, me, "ref", str(out)], env=env0, check=False).returncode != 0
-    for name, spec in LAYOUTS.items():
-        if names and name not in names:
-            continue
+    env0 = dict(os.environ, CUDA_VISIBLE_DEVICES=visible[0])
+    failures += subprocess.run([sys.executable, me, "ref", str(out)], env=env0, check=False).returncode != 0
+    for name in selected:
+        spec = LAYOUTS[name]
         if spec[0] > len(visible):
-            print(f"[EP-ETP] {name}: needs {spec[0]} GPUs, {len(visible)} visible; not run", flush=True)
+            print(f"[EP-ETP] {name}: FAIL needs {spec[0]} GPUs, {len(visible)} visible; not run", flush=True)
+            failures += 1
             continue
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=",".join(visible[:spec[0]]))
         rc = subprocess.run([sys.executable, "-m", "torch.distributed.run", "--standalone",
@@ -482,7 +589,7 @@ def main(argv: list[str]) -> int:
             traceback.print_exc()
             return 1
     elif mode == "compare":
-        return 1 if compare(Path(argv[1])) else 0
+        return 1 if compare(Path(argv[1]), argv[2:] or None) else 0
     elif mode == "suite":
         return run_suite(Path(argv[1]), argv[2:] or None)
     else:

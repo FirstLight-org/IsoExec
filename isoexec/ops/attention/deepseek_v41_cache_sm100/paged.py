@@ -20,6 +20,9 @@ its main list (W fixed slots) and the FP8 compressed pool as its extra list -- b
 recipe-3 program (whose lists use the same fixed slots), so paged == contiguous == incremental == full.
 Everything is device-resident and shape-static for a given (tokens, sequences, group bounds): a decode
 step is CUDA-graph capturable once its plans are warm (tests/test_paged_gpu.py).
+
+The low-bit recipe (``PagedPools(lowbit=True)`` or ``pools.lowbit``) stores NVFP4 288 B compressed records and runs the
+low-bit leaf and FP8 wo_a, bit for bit ``ops.attention_full(lowbit=True)``.
 """
 from __future__ import annotations
 
@@ -40,9 +43,14 @@ RECIPE = 3
 
 
 class PagedPools:
-    def __init__(self, cfg, *, window_pages, comp_pages, state_slots, max_len, device="cuda", layers=None):
+    """``lowbit``: compressed pools of NVFP4 288 B records (low-bit recipe) instead of FP8 528 B records."""
+
+    def __init__(self, cfg, *, window_pages, comp_pages, state_slots, max_len, device="cuda", layers=None,
+                 lowbit=False):
         ops.supported_config(cfg)
         self.cfg, self.max_len, self.device = cfg, max_len, torch.device(device)
+        self.lowbit = bool(lowbit)
+        comp_bytes = spec.KV_RECORD_BYTES_NVFP4 if self.lowbit else spec.KV_RECORD_BYTES
         layers = range(cfg.num_hidden_layers) if layers is None else layers
         self.window = {i: torch.zeros((window_pages, 64, spec.KV_RECORD_BYTES), dtype=torch.uint8, device=device)
                        for i in layers}
@@ -50,7 +58,7 @@ class PagedPools:
         for i in layers:
             r = cfg.compress_ratios[i]
             if r and i in cfg.kv_source_layer_ids:
-                self.comp[i] = torch.zeros((comp_pages[r], 64, spec.KV_RECORD_BYTES), dtype=torch.uint8, device=device)
+                self.comp[i] = torch.zeros((comp_pages[r], 64, comp_bytes), dtype=torch.uint8, device=device)
                 self.index[i] = torch.zeros((comp_pages[r], 64, 1, 132), dtype=torch.uint8, device=device)
                 if r > 1:
                     self.state[i] = torch.zeros((state_slots, r, 1024), dtype=torch.float32, device=device)
@@ -388,11 +396,13 @@ class _Early:
 
 
 def _refuse_checkpoint_provider(linear_fn, module):
-    """Projections run through ``linear_fn`` on the layer's own weights: raw FP8/FP4 checkpoint providers and
-    weights are refused (the decoded BF16 masters are served)."""
+    """Projections run through ``linear_fn`` on the layer's own weights: raw FP8/FP4 checkpoint providers are refused,
+    and so are raw checkpoint weights unless ``linear_fn.release_codes``."""
     if getattr(linear_fn, "storage", None) in ("deepseek_fp8", "deepseek_fp4"):
         raise NotImplementedError("raw FP8/FP4 checkpoint projection providers are not served by this composition; "
                                   "load the checkpoint decoded to BF16 masters")
+    if getattr(linear_fn, "release_codes", False):
+        return
     for p in (module.wq_a.weight, module.wkv.weight, module.wq_b.weight):
         ops._refuse_raw_checkpoint(p, "attention projection")
 
@@ -418,7 +428,7 @@ def _aux_stream(dev):
     return aux
 
 
-def _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=False):
+def _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=False, lowbit=False):
     """Issue the x-only projections on the auxiliary stream (see ``MULTI_STREAM_TOKENS``), or None.
 
     Ordering contract (MegaMoE, any collective): the region holds only finite compute kernels (mm_sm100 BF16
@@ -440,7 +450,7 @@ def _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=False):
         if kv_src:
             comp = module.compressor
             if r == 1:
-                values["comp"] = ops.mm(x2d, ops._bf16_weight(comp, "wkv", comp.wkv.weight, False))
+                values["comp"] = ops.mm(x2d, ops._bf16_weight(comp, "wkv", comp.wkv.weight, False), root_fp32=lowbit)
             else:
                 wcat = ops._cache(comp).get("wcat", (comp.wkv.weight, comp.wgate.weight),
                                             lambda: torch.cat((comp.wkv.weight, comp.wgate.weight), 0)
@@ -461,6 +471,19 @@ def _side_stream(device):
     return stream
 
 
+def _lowbit(pools, cfg, index, tp, module, x):
+    """The recipe of ``pools``, refused if the compressed pool's record width does not match it."""
+    lowbit = bool(getattr(pools, "lowbit", False))
+    if cfg.compress_ratios[index]:
+        width = pools.comp[cfg.source_layer(index, "kv")].shape[-1]
+        if width != (spec.KV_RECORD_BYTES_NVFP4 if lowbit else spec.KV_RECORD_BYTES):
+            raise ValueError(f"compressed pool of {width} B records under the {'low-bit' if lowbit else 'BF16'} recipe")
+    if lowbit:
+        ops.lowbit_supported(cfg, tp)
+        ops.refuse_lowbit_grad(module, x)
+    return lowbit
+
+
 @torch.no_grad()
 def attention_paged(module, x, cfg, index, pools, batch, *, linear_fn, dequant_fn):
     return ops.drive(attention_paged_gen(module, x, cfg, index, pools, batch, linear_fn=linear_fn,
@@ -476,6 +499,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
     H, D, W, eps = cfg.num_attention_heads // tp, cfg.head_dim, cfg.sliding_window, cfg.rms_norm_eps
     r = cfg.compress_ratios[index]
     dev = x.device
+    lowbit = _lowbit(pools, cfg, index, tp, module, x)
     # Layers of one forward run in ascending index order; a layer at or below the last one seen starts a
     # new forward (a new step, a warmup repeat or a graph capture after warmup), so nothing derived by an
     # earlier forward (step metadata, top-k, candidates) can be read by this one, even when the host did
@@ -498,7 +522,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
         m3 = members + (ops.index_weights_holder(module.indexer, cfg),)
         if linear_fn.packs(m3):
             members = m3
-    early = _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=len(members) == 3)
+    early = _x_projections_aux(module, x, cfg, index, r, N, dev, weights_packed=len(members) == 3, lowbit=lowbit)
     packed_weights = None
     win_bt = batch.win_bt[index] if isinstance(batch.win_bt, dict) else batch.win_bt
     window_key = win_bt.data_ptr() if isinstance(batch.win_bt, dict) else None
@@ -589,6 +613,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
     # at H 64, -0.02-0.10 ms at H 8), and the inverse RoPE stays a launch anyway (group-major permutation).
     leaf_rope = LEAF_ROPE and not torch.is_grad_enabled() and N > 0 and cfg.o_groups // tp == 1
     rope_o = leaf_rope
+    unroped = leaf_rope or lowbit          # the leaf rotates the query (the low-bit leaf always does)
     # Index-source layers: the query projection + RoPE (needed only by the attention core) run on a side
     # stream while the compressor / indexer / score reduction run on the current one; the streams join
     # before the attention lists. Fixed program order, disjoint outputs: no bit depends on the overlap.
@@ -604,7 +629,7 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
         qf, iqf = qr_linear.packed((module.wq_b, module.indexer.wq_b), qr.view(1, N, -1))
         packed_iq = iqf.reshape(N, cfg.index_n_heads, 128)
         q = qf.reshape(N, H, D)
-        if not leaf_rope:
+        if not unroped:
             q = ops.q_rope(q.reshape(N * H, D), D, table, ops.Pos(pos=pos, div=H))
         side = None                     # computed on the current stream: nothing to join
     elif side is not None:
@@ -612,10 +637,10 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
         side.wait_stream(main_stream)
         with torch.cuda.stream(side):
             q = qr_linear(module.wq_b, qr.view(1, N, -1)).reshape(N * H, D)
-            q = q.contiguous() if leaf_rope else ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
+            q = q.contiguous() if unroped else ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
     else:
         q = qr_linear(module.wq_b, qr.view(1, N, -1)).reshape(N * H, D)
-        q = q.contiguous() if leaf_rope else ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
+        q = q.contiguous() if unroped else ops.q_rope(q, D, table, ops.Pos(pos=pos, div=H))
     extra = None
     if r:
         key = cfg.source_layer(index, "kv")
@@ -631,8 +656,8 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
             comp = module.compressor
             x2d = x.contiguous()
             if r == 1:
-                lat = early.take("comp") if early is not None else ops.mm(x2d, ops._bf16_weight(comp, "wkv", comp.wkv.weight, False))
-                latent = ops._row(lat, comp.norm.weight, spec.ROW_LATENT_NORM, 512, eps=eps)
+                latent = ops.ratio1_latent(comp, x2d, eps, lowbit=lowbit,
+                                           proj=early.take("comp") if early is not None else None)
                 gseq, cidx = batch.tok_seq, pos
                 dest = _per_step(batch, ("comp_rows", ckey), lambda: _rows(cbt, gseq, cidx, batch.valid, batch.comp_per))
                 idest = dest if ibt is cbt else _per_step(batch, ("index_rows", r), lambda: _rows(ibt, gseq, cidx, batch.valid))
@@ -657,11 +682,12 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
                     extension().comp_post(proj, batch.cu_q, batch.p0, st, batch.state_slot, gseq, gk, r,
                                           ops.f32_param(comp.norm.weight), float(eps), latent, valid, cidx, gpos,
                                           cbt, batch.comp_per, dest, None if ibt is cbt else ibt,
-                                          None if ibt is cbt else idest, cos, sin, pools.comp[key])
+                                          None if ibt is cbt else idest, cos, sin, pools.comp[key], lowbit)
                 else:
                     latent = (torch.zeros if batch.valid is not None else torch.empty)((G, 512), dtype=torch.bfloat16, device=dev)
                     extension().pool_varlen(proj, batch.cu_q, batch.p0, st, batch.state_slot, gseq, gk, r,
-                                            ops.f32_param(comp.norm.weight), float(eps), latent, valid, cidx, True)
+                                            ops.f32_param(comp.norm.weight), float(eps), latent, valid, cidx, True,
+                                            lowbit)
                     extension().state_update(proj, batch.cu_q, batch.p0, st, batch.state_slot, r)
                     dest = _rows(cbt, gseq, cidx, valid, batch.comp_per)
                     idest = dest if ibt is cbt else _rows(ibt, gseq, cidx, valid)
@@ -798,6 +824,13 @@ def attention_paged_gen(module, x, cfg, index, pools, batch, *, linear_fn, dequa
     else:
         main, extra = _per_step(batch, ("lists", window_key, ckey if r else r, gen,
                                         None if floor is None else "floor"), make_lists)
+    if lowbit:
+        # the low-bit leaf on the FP8 window pool and the NVFP4 compressed pool, then ops.output_projection_lowbit
+        from isoexec.ops.attention.sparse_sm100.dualrail import dualrail_attn_lowbit
+        o, _ = dualrail_attn_lowbit(q.view(N, H, D), pools.window[index], main, D ** -0.5, rope=(cos, sin, pos),
+                                    sink=module.attn_sink, extra_kv=pools.comp[cfg.source_layer(index, "kv")] if r else None,
+                                    extra_lists=extra)
+        return ops.output_projection_lowbit(module, o, cfg, N, linear_fn, dequant_fn, tp=tp).view(N, -1)
     from isoexec.ops.attention.sparse_sm100.dualrail import dualrail_attn
     o, _ = dualrail_attn(q.view(N, H, D), pools.window[index], main, D ** -0.5, sink=module.attn_sink,
                          extra_kv=pools.comp[cfg.source_layer(index, "kv")] if r else None, extra_lists=extra,

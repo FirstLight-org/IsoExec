@@ -433,7 +433,7 @@ FLAGS: List[Flag] = [
     ),
     Flag(
         "ISOEXEC_GDN_CPR_MIN_PAGES",
-        "0",
+        "1",
         ("engine",),
         "minimal vLLM mamba pages under cpr (private pools carry the state)",
         DEPLOYMENT,
@@ -734,6 +734,55 @@ FLAGS: List[Flag] = [
         default_dynamic=True,
     ),
     Flag(
+        "ISOEXEC_PIK_CE_OVERLAP",
+        "1",
+        ("both",),
+        "pik large-M row-parallel site: reduction overlapped behind the producer GEMM on copy engines",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Schedule only (pik/ce_overlap.py): token chunks; the fp32 rank node, the policy's cross-rank tree "
+        "and the one bf16 RNE are unchanged, so the bits equal the serial site. Engages at M >= "
+        "ISOEXEC_PIK_CE_MIN_M on a P2P TP group of 2/4/8 with more than one hardware queue, eager only. "
+        "Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_MIN_M",
+        "2048",
+        ("both",),
+        "pik copy-engine overlap: rows from which a row-parallel site is overlapped",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_ROWS",
+        "0",
+        ("both",),
+        "pik copy-engine overlap: rows per token chunk (0 = 2048)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only; any chunking gives the same bits. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_TAIL",
+        "-1",
+        ("both",),
+        "pik copy-engine overlap: rows of the last chunk (-1 = half a chunk, 0 = uniform chunks)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only; any chunking gives the same bits. Agreed across the TP group.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_CE_RESERVE_SMS",
+        "0",
+        ("both",),
+        "pik copy-engine overlap: SMs withheld from the producer GEMM for the owner fold (0 = none)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: the persistent GEMM's tile arithmetic does not depend on its CTA count, the fold's on "
+        "its grid. TP2 8xH100: 4 SMs gave -4%/-8% on 27B down_proj M 8192/16384 but +23% on o_proj M 8192; off.",
+    ),
+    Flag(
         "ISOEXEC_PIK_OVERLAP_CHUNKS",
         "0",
         ("trainer",),
@@ -941,6 +990,18 @@ FLAGS: List[Flag] = [
         "TP group (checked at first use).",
     ),
     Flag(
+        "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB",
+        "",
+        ("both",),
+        "flat owner all-reduce skip window, \"lo:hi\" KiB of one rank's wire bytes in which flat_all_reduce declines "
+        "(empty = per-world table, no window by default; \"0:0\" disables)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Speed only: inside the window the Lamport / NCCL owner path runs, which evaluates the same per-element "
+        "tree (pik_owner_flat_gpu.py compares both). Every rank of a TP group must take the same path, so it is "
+        "compared across processes.",
+    ),
+    Flag(
         "ISOEXEC_PIK_OWNER_LEAF_MIN_M",
         "1",
         ("both",),
@@ -961,6 +1022,22 @@ FLAGS: List[Flag] = [
         (TRAIN, ENGINE),
         notes="Speed only (same tree, same root round). Off by default: at world 4 the legacy Triton push "
         "kernel measured faster on fp32 nodes at M >= 256. Agreed across the TP group at first use.",
+    ),
+    Flag(
+        "ISOEXEC_PIK_SCHED_RACE",
+        "0",
+        ("both",),
+        "pik row-parallel GEMM schedule pick where no static rule decides (a device that is neither Hopper nor "
+        "Blackwell, or a Hopper leaf tree the sm90 producer cannot serve): 1 races the admitted schedules by wall "
+        "clock at the first call of a shape bucket (per process), 0 takes the first admitted in candidate order",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Never read for a Hopper shape the sm90 producer serves (the offline table up to M 8192, its top row "
+        "above it, the sm90 producer where the table has no admitted entry) nor on Blackwell: production picks are "
+        "a fixed function of the shape. A race is a per-process "
+        "wall-clock outcome, so two ranks or the two runtimes may land on different admitted schedules; admission "
+        "is bit for bit only where the sm90 producer is the reference (elsewhere it is the eager leaf tree at "
+        "rtol), hence a compared switch. Every pick this flag decides is logged (pik.gemm.SCHED_COUNTS).",
     ),
     Flag(
         "ISOEXEC_PIK_OWNER_ROUTE",
@@ -1041,8 +1118,8 @@ FLAGS: List[Flag] = [
         "fuse the residual join + RMSNorm consuming a row-parallel output into the owner Lamport kernel",
         DEPLOYMENT,
         (TRAIN, ENGINE),
-        notes="Launch structure only: the epilogue is norms recipe v1 (add_rms_fwd's per-row program, same "
-        "lane chain, fold, rstd and roundings) on the bf16 root. Wired by the residual+norm fusion pass on "
+        notes="Launch structure only: the epilogue is norms RMS recipe v2 (rms_fwd<RES=true>'s per-row program, "
+        "same A chains per lane, fold, rstd and roundings) on the bf16 root. Wired by the residual+norm fusion pass on "
         "proven single-consumer pairs; no-grad forwards only; admitted per class by a group-agreed bit compare "
         "against the legacy reduction followed by the bound unfused add+norm. Requires ISOEXEC_PIK_OWNER_AR=1.",
     ),
@@ -1056,6 +1133,48 @@ FLAGS: List[Flag] = [
         notes="Schedule only: built with CUTLASS_ENABLE_GDC_FOR_SM90, every kernel schedule waits on its "
         "predecessor before its first global access and triggers its dependents after its last mainloop tile; "
         "no operand or rounding changes. Read once per process by the extension.",
+    ),
+    Flag(
+        "ISOEXEC_NORMS_SM90_PDL",
+        "1",
+        ("both",),
+        "launch the sm90 RMS / add+RMS / gated norm forward kernels with programmatic dependent launch",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Schedule only (norms_sm90/csrc/plan.h::fwd_pdl): every forward kernel waits on its predecessor "
+        "(griddepcontrol.wait) before its first global access; no operand or rounding changes. Off for a value "
+        "starting with 0, f or n. Read once per process by the extension.",
+    ),
+    Flag(
+        "ISOEXEC_ROPE_SM90_PDL",
+        "1",
+        ("both",),
+        "launch the sm90 q/k norm + RoPE warp-plan forward with programmatic dependent launch",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Schedule only (rope_sm90/csrc/qknorm.cu::qk_pdl): the kernel waits on its predecessor before any "
+        "global access. Off for a value starting with 0, f or n. Read once per process by the extension.",
+    ),
+    Flag(
+        "ISOEXEC_ROPE_SM90_QK_WARP",
+        "1",
+        ("both",),
+        "run the sm90 q/k norm + RoPE forward one warp per row (0: the per-row CTA plan)",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="Execution plan only (rope_sm90/csrc/qknorm.cu::warp_plan): both plans evaluate the same balanced "
+        "tree and roundings, bit for bit (tests/test_qk_warp_plan_gpu.py). The plan is a function of this "
+        "switch, the dtype (bf16) and the shapes only: an operand or cos/sin table its 16-byte / float2 loads "
+        "cannot address is copied to an aligned buffer, never sent to the other plan "
+        "(tests/test_qk_operand_layout_gpu.py). Off for a value starting with 0. Read once per process by "
+        "the extension.",
+    ),
+    Flag(
+        "ISOEXEC_GQA_SM100_CHECK", "", ("both",),
+        "read the sm100 GQA plan's overflow flag back on the host after every uncaptured call (test batteries)",
+        DIAGNOSTIC, (TRAIN, ENGINE),
+        notes="attention/gqa_sm100/csrc/host.cu: set (any value) adds a device-to-host copy and a check; the "
+        "kernels and their outputs are unchanged.",
     ),
     Flag(
         "ISOEXEC_PIK_OWNER_PDL",
@@ -1390,14 +1509,6 @@ FLAGS: List[Flag] = [
         "only, the same rows and lists either way (tests/test_window_glue_gpu.py).",
     ),
     Flag(
-        "ISOEXEC_V41_PIECEWISE_BREAKS", "component", ("engine",),
-        "V4.1 breaks of vLLM's breakable PIECEWISE graphs: component = every V4.1 component one eager break, core = "
-        "breaks at the attention cores (mHC, norms, experts captured)",
-        DEPLOYMENT, (ENGINE,),
-        notes="models/deepseek_v4_1_flash/piecewise.py; agreed over the TP group at bind (core only when every rank "
-        "asks for it). Launch structure only: the same kernels on the same operands, rows independent.",
-    ),
-    Flag(
         "ISOEXEC_QKV_POST_SPLIT_ROWS", "256", ("both",),
         "row bound of the column-split qkv_post launch of the V4.1 paged step",
         DEPLOYMENT, (TRAIN, ENGINE),
@@ -1470,17 +1581,25 @@ FLAGS: List[Flag] = [
         notes="Selects no kernel: a hit loads the same bytes either way; only whether a miss may compile changes.",
     ),
     Flag(
+        "ISOEXEC_HOST_BUFFERS", "shm", ("both",),
+        "backing of the node-shared host-resident buffers (the V4.1 Engram tables): shm = a file in /dev/shm, "
+        "memfd = an anonymous shmem file the co-located ranks open through /proc/<pid>/fd",
+        DEPLOYMENT, (TRAIN, ENGINE),
+        notes="runtimes/vllm/host_tables.py. Selects no kernel: the same shmem pages, bytes and cudaHostRegister "
+        "either way; memfd is for hosts whose /dev/shm mount is smaller than the segments.",
+    ),
+    Flag(
         "ISOEXEC_PREBUILT_VERIFY", "0", ("both",),
         "re-hash each prebuilt extension and the toolchain headers its build read at every load (off: size check)",
         DIAGNOSTIC, (TRAIN, ENGINE),
         notes="Selects no kernel: a failing entry is a miss (rebuild) or, in prebuilt-only mode, a named refusal.",
     ),
     Flag(
-        "ISOEXEC_DG_JIT_SEAL", "", ("engine",),
-        "debug assertion: a DeepGEMM JIT compile after the engine worker's load_model ('load') or warm-up ('serve') "
-        "fails with ISOEXEC_DG_JIT_SEALED naming the kernel, a Triton compile after the warm-up the same way "
-        "(ops/prebuilt_env.seal)",
-        DIAGNOSTIC, (ENGINE,),
+        "ISOEXEC_DG_JIT_SEAL", "", ("both",),
+        "debug assertion: a DeepGEMM / Triton JIT compile or torch-extension build after the engine worker's load_model "
+        "('load') or warm-up ('serve'), or the trainer's preparation ('train'; a comma list names several), fails with "
+        "ISOEXEC_DG_JIT_SEALED naming the kernel (ops/prebuilt_env.seal)",
+        DIAGNOSTIC, (TRAIN, ENGINE),
         notes="Selects no kernel: a hit loads the same bytes; a miss after the seal point fails instead of compiling.",
     ),
     Flag(
@@ -1640,6 +1759,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_MOE_PIK_OWNER_COMBINE",
     "ISOEXEC_MOE_ROUTER_O2",
     "ISOEXEC_NATIVE_NORM_MEMO",
+    "ISOEXEC_NORMS_SM90_PDL",
     "ISOEXEC_PACKED_META_CACHE",
     "ISOEXEC_PIK",
     "ISOEXEC_PIK_AR_CROSSOVER",
@@ -1654,6 +1774,7 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_ONESHOT_MB",
     "ISOEXEC_PIK_OWNER_AR",
     "ISOEXEC_PIK_OWNER_ARNORM",
+    "ISOEXEC_PIK_OWNER_FLAT_AR_SKIP_KB",
     "ISOEXEC_PIK_OWNER_LAMPORT",
     "ISOEXEC_PIK_OWNER_LAMPORT_BLOCKS",
     "ISOEXEC_PIK_OWNER_LAMPORT_KB",
@@ -1666,6 +1787,9 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_OWNER_PUSH",
     "ISOEXEC_PIK_OWNER_ROUTE",
     "ISOEXEC_PIK_P2P",
+    "ISOEXEC_PIK_SCHED_RACE",
+    "ISOEXEC_ROPE_SM90_PDL",
+    "ISOEXEC_ROPE_SM90_QK_WARP",
     "ISOEXEC_SHARD_SAMPLER",
     "ISOEXEC_TARGET_BATCH",
     "ISOEXEC_TRAINER_BUCKET_PACK",
@@ -1676,6 +1800,9 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
 )
 
 SIDE_LOCAL_SWITCHES: Dict[str, str] = {
+    "ISOEXEC_RUN_RECEIPTS": "a directory for per-rank JSON receipts (the trainer's resolved EP gradient-sum mode, "
+                            "ops/collectives/ep_step_sum.report); diagnostics output only, selects no numerical "
+                            "recipe, so processes may differ",
     "ISOEXEC_MOE_SHARED_STREAM": "engine-only scheduling (shared expert on a side stream, joined before the "
                                  "combine); the same kernels on the same operands, so ranks may differ",
     "ISOEXEC_MOE_ROUTER_PACKED_MAX_T": "launch-form choice of the SM90 o2 router (packed int64 max vs float "
@@ -1683,6 +1810,8 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
                                        "is the policy's id-ordered chain, so no bit depends on it",
     "ISOEXEC_GDN_CPR_DECODE_TUNE": "engine-only execution choice (decode CTAs per head, measured per process); "
                                    "every split gives the same bits, so processes and ranks may differ",
+    "ISOEXEC_GQA_SM100_CHECK": "test-battery host readback of the sm100 GQA plan's overflow flag; kernels and "
+                               "outputs are unchanged, so processes may differ",
     "ISOEXEC_VLLM_EXACT_SLEEP": "engine sleep level / host-backup policy; the bytes a forward reads after the "
                                 "weight update are the same at level 1 and exact level 2, so processes may differ",
     "TORCH_EXTENSIONS_DIR": "a filesystem cache root; compiler inputs are classified separately",
@@ -1702,16 +1831,42 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
                                       "same bits; the group uses the minimum over its ranks (probe)",
     "ISOEXEC_PIK_OVERLAP": "schedule only (which stream runs a reduce, how many token chunks a site has); "
                            "per-element leaves/tree/root are unchanged; agreed across the TP group",
+    "ISOEXEC_PIK_CE_OVERLAP": "schedule only (token chunks of a large-M row-parallel site, copy-engine transport); "
+                              "fp32 node, cross-rank tree and root round unchanged; agreed across the TP group",
+    "ISOEXEC_PIK_CE_MIN_M": "schedule only (rows from which the copy-engine overlap engages); agreed across the TP group",
+    "ISOEXEC_PIK_CE_ROWS": "schedule only (rows per chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CE_TAIL": "schedule only (rows of the last chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CE_RESERVE_SMS": "schedule only (GEMM CTA count and fold grid); arithmetic independent of both",
     "ISOEXEC_PIK_OVERLAP_CHUNKS": "schedule only (token chunks of a pipelined row-parallel site); agreed across "
                                   "the TP group",
     "ISOEXEC_PIK_OVERLAP_MIN_M": "schedule only (rows from which a site is pipelined); agreed across the TP group",
+    # pik.rp_chunk (the fused large-M row-parallel site). Whether the site runs, and with which launch plan, never
+    # changes a bit: its fp32 node, cross-rank tree and root round are the next site's. Every rank of a TP group
+    # all-gathers ALL of these, resolved, once before the site's first communication (rp_chunk._agreed, an exact
+    # per-key record); a rank that differs is rp_chunk.ConfigDiverged on every rank, naming the key and the ranks.
+    # Trainer and engine may differ.
+    "ISOEXEC_PIK_CHUNK": "site selection only (auto / force / off); same bits as the next site; agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_TP": "site selection only (TP sizes the site serves); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_MIN_M": "site selection only (rows from which the site engages); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_R": "schedule only (comm CTAs withheld from the GEMM); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_ROWS": "schedule only (rows per chunk); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_THREADS": "schedule only (threads per comm CTA); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_LAG": "schedule only (fold / gather lag in chunk steps); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_SERIAL": "schedule only (serial instead of overlapped form); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_SERIAL_R": "schedule only (comm CTAs of the serial form); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_ROLES": "schedule only (comm CTA role split); agreed across the TP group",
+    "ISOEXEC_PIK_CHUNK_CONFIG": "schedule only (node GEMM tile config id); tile arithmetic is the config table's, "
+                                "bit-equal across ids by the mm_sm90 contract; agreed across the TP group",
+    "ISOEXEC_PIK_PLAN_MEMO": "memoization only (reduce-scatter plan reuse): the same kernels on the same buffers "
+                             "with the same arguments; processes and ranks may differ",
     "ISOEXEC_PIK_OVERLAP_COMM_SMS": "schedule only (persistent GEMM CTA cap during overlap); tile arithmetic is "
                                     "independent of the CTA count",
     "CUDA_DEVICE_MAX_CONNECTIONS": "hardware work-queue count; pik/lane.py reads it only to decide whether "
                                    "comm/compute overlap can run (schedule only, agreed within the TP group); "
                                    "trainer and engine may differ",
-    "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES": "torch's ordinal check, relaxed by pik only after a group "
-                                                "probe proved distinct physical GPUs; transport only",
+    "TORCH_SYMM_MEM_ALLOW_OVERLAPPING_DEVICES": "torch's ordinal check, relaxed by pik's probe or the "
+                                                "node_local symmetric-memory admission only after the group's "
+                                                "device UUIDs proved distinct physical GPUs; transport only",
     "ISOEXEC_GQA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
     "ISOEXEC_GQA_SM90_BUILD_VERBOSE": "compiler logging only; selects no kernel",
     "ISOEXEC_MLA_SM90_BUILD_DIR": "a filesystem cache location; compiler inputs are classified separately",
@@ -1794,8 +1949,6 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "ISOEXEC_DS_MULTI_STREAM_TOKENS": "auxiliary-stream placement of the x-only projections; the same GEMMs",
     "ISOEXEC_DUALRAIL_PLAN": "dual-rail sparse-attention plan; plans are bitwise equal (ownership only)",
     "ISOEXEC_V41_WINDOW_GLUE": "launch structure of the V4.1 engine window rows / lists; the same integers",
-    "ISOEXEC_V41_PIECEWISE_BREAKS": "graph-break structure of the V4.1 engine's PIECEWISE graphs; the same kernels on "
-                                    "the same operands either way",
     "ISOEXEC_DETREDUCE_TREE_LAMPORT_CAP": "tree all-reduce workspace capacity; the reduction is elementwise",
     "ISOEXEC_DEEPGEMM_PDL": "launch attribute of the DeepGEMM projection launches; the same kernels and bits",
     "ISOEXEC_DEEPGEMM_EARLY": "early-launch mode of the DeepGEMM BF16 projection under PDL (trigger point, weight "
@@ -1855,12 +2008,14 @@ SIDE_LOCAL_SWITCHES: Dict[str, str] = {
     "CUDNN_HOME": "include directories folded into the prebuilt store's key by content",
     "CUDNN_PATH": "include directories folded into the prebuilt store's key by content",
     "ISOEXEC_LOAD_TIMERS_DIR": "diagnostics: where cold-start timer records are written",
+    "ISOEXEC_HOST_BUFFERS": "where the node-shared host buffers live (a /dev/shm file or a memfd); the same shmem "
+                            "pages and bytes, selects no kernel",
     "ISOEXEC_DG_JIT_NVCC_COMPILER": "the compiler the vendored DeepGEMM JIT runs; prebuilt-only mode points it at a "
                                     "refusal that answers --version with the real nvcc, so every key is unchanged",
-    "ISOEXEC_DG_JIT_SEAL": "diagnostics: refuse a DeepGEMM JIT compile after the engine's load or warm-up "
-                           "(ops/prebuilt_env.seal); a hit loads the same kernel, a miss fails instead of compiling",
-    "ISOEXEC_DG_JIT_SEALED": "set by the process at its seal point (ISOEXEC_DG_JIT_SEAL); read by the nvcc gate and "
-                             "the torch extension build",
+    "ISOEXEC_DG_JIT_SEAL": "diagnostics: refuse a JIT compile after the engine's load or warm-up or the trainer's "
+                           "preparation (ops/prebuilt_env.seal); a hit loads the same kernel, a miss fails instead "
+                           "of compiling",
+    "ISOEXEC_DG_JIT_SEALED": "set by the process at its seal point (ISOEXEC_DG_JIT_SEAL); read by the seal's gates only",
     "TRITON_CACHE_DIR": "a filesystem cache location",
     "TRITON_CACHE_MANAGER": "Triton's cache class; prebuilt-only mode refuses misses, a hit loads the same kernel",
     "TORCH_CUDA_ARCH_LIST": "folded into the prebuilt store's key; each build sets its own arch list",

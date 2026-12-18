@@ -8,7 +8,7 @@ package's paged kernel.
 The native model calls the kernel through ``runtimes/vllm/bindings.PagedAttentionBinding``; this
 backend supplies the KV cache layout, the cache-update op and the metadata builder, and its own
 ``forward`` runs the same paged core (gqa_sm90: FA3 under the fixed segment split
-``sm90_fa3_segsplit_v1``; gqa_sm100: the segment-tree forward) for any caller of vLLM's
+``sm90_fa3_policy_v3``, the schedule policy's segmentation; gqa_sm100: the segment-tree forward) for any caller of vLLM's
 ``Attention.forward``.
 
 A package whose paged core needs a persistent workspace (gqa_sm90: the lse, scheduler metadata and
@@ -23,7 +23,8 @@ because vLLM asks for them while it is still configuring the engine.
 """
 
 import importlib
-from typing import cast
+import inspect
+from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -35,10 +36,12 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum, register_backend
-from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from isoexec.ops.attention.paged_kv import split_paged_kv_cache
+
+if TYPE_CHECKING:     # annotation only
+    from vllm.v1.kv_cache_interface import KVCacheSpec
 
 
 def paged_cache_contract():
@@ -72,7 +75,11 @@ class PyTorchVarlenAttentionMetadataBuilder(FlashAttentionMetadataBuilder):
 
 def _reserve_paged_workspace(kv_cache_spec, vllm_config, device) -> None:
     """Size the paged core's workspace for the largest step this engine can schedule (no-op for a package
-    without one). Under PCP a rank holds up to two chunks per prefill, so the sequence bound doubles."""
+    without one). Under PCP a rank holds up to two chunks per prefill, so the sequence bound doubles.
+
+    The engine's ``max_model_len`` and KV block size are passed too: together they are the block table's
+    capacity (vLLM sizes its rows as ``cdiv(max_model_len, block_size)``), the bound the paged kernel plans every
+    call by. The package sizes for it and refuses a capacity it cannot serve here, before any capture."""
     reserve = getattr(paged_cache_contract(), "reserve_paged_workspace", None)
     if reserve is None or torch.device(device).type != "cuda":
         return
@@ -80,9 +87,13 @@ def _reserve_paged_workspace(kv_cache_spec, vllm_config, device) -> None:
     pcp = getattr(parallel, "prefill_context_parallel_size", 1) or 1
     head_dim_v = getattr(kv_cache_spec, "head_size_v", None) or getattr(kv_cache_spec, "head_size", None) \
         or model.get_head_size()
+    limits = {}
+    max_model_len, block_size = getattr(model, "max_model_len", None), getattr(kv_cache_spec, "block_size", None)
+    if max_model_len and block_size and "max_context" in inspect.signature(reserve).parameters:
+        limits = {"max_context": int(max_model_len), "page_size": int(block_size)}
     reserve(device=device, max_tokens=int(sched.max_num_batched_tokens),
             max_seqs=int(sched.max_num_seqs) * (2 if pcp > 1 else 1),
-            num_heads=int(model.get_num_attention_heads(parallel)), head_dim_v=int(head_dim_v))
+            num_heads=int(model.get_num_attention_heads(parallel)), head_dim_v=int(head_dim_v), **limits)
 
 
 @register_backend(AttentionBackendEnum.CUSTOM)
@@ -102,7 +113,7 @@ class PyTorchVarlenAttentionBackend(FlashAttentionBackend):
         return PyTorchVarlenAttentionMetadataBuilder
 
     @classmethod
-    def get_supported_kernel_block_sizes(cls, kv_cache_spec: KVCacheSpec | None = None) -> list[int | MultipleOf]:
+    def get_supported_kernel_block_sizes(cls, kv_cache_spec: "KVCacheSpec | None" = None) -> list[int | MultipleOf]:
         multiple = _page_multiple()
         return super().get_supported_kernel_block_sizes(kv_cache_spec) if multiple is None else [MultipleOf(multiple)]
 

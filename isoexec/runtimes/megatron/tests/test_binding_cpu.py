@@ -380,7 +380,7 @@ def test_ep_replicas_contribute_once_to_megatron_optimizer_norm():
 
 
 @pytest.mark.parametrize(("tp", "cp", "dp", "ep", "etp"), [
-    (2, 1, 2, 2, 2), (4, 1, 1, 2, 2), (4, 1, 2, 2, 4), (1, 1, 4, 2, 2), (2, 1, 4, 2, 4), (8, 1, 2, 2, 8),
+    (2, 1, 2, 2, 2), (4, 1, 1, 2, 2), (4, 1, 2, 2, 4), (1, 1, 4, 2, 2), (2, 1, 4, 2, 4),
     (2, 2, 2, 2, 4), (8, 1, 1, 4, 2),
 ])
 def test_placement_admits_expert_tensor_parallelism_at_ep(tp, cp, dp, ep, etp):
@@ -394,7 +394,11 @@ def test_placement_admits_expert_tensor_parallelism_at_ep(tp, cp, dp, ep, etp):
 
 @pytest.mark.parametrize(("tp", "dp", "ep", "etp", "match"), [
     (2, 1, 2, 2, "must divide"),            # ETP*EP = 4 does not divide TP*CP*DP = 2
-    (4, 1, 2, 3, "admits expert_tensor"),   # not a power of two
+    (4, 1, 2, 3, "admits expert_tensor"),   # not an admitted ETP degree
+    (8, 2, 2, 8, "never validated"),         # ETP8 x EP2 (16 GPUs): leaf plan admits it, no GPU evidence
+    (4, 4, 2, 8, "never validated"),
+    (4, 4, 4, 4, "never validated"),         # EP4 x ETP4 and EP8 x ETP2 (16 ranks): no GPU layout
+    (4, 4, 8, 2, "never validated"),
     (2, 2, 1, 1, "expert_tensor_parallel_size=2 at TP=2, EP=1"),
 ])
 def test_placement_refuses_layouts_megatron_refuses(tp, dp, ep, etp, match):
@@ -429,6 +433,35 @@ def test_ep2_etp2_moe_binding_splits_owned_experts(monkeypatch, tp, etp_rank):
     assert experts.inputs["seams"] == ("n_leaves", "dgrad_group") and experts.inputs["ep"] == 2
     assert target.layer.slots.expert_mlp.__name__ == "expert_mlp_ep2_a2a_etp2"
     assert target.layer.slots.resolved()["combine"].inputs["ep_movement"] == "owner_fold"
+
+
+@pytest.mark.parametrize("weight_after_fc2", [False, True])
+@pytest.mark.parametrize("tp", [2, 4])
+def test_ep1_etp_moe_binding_finishes_the_dgrad_tree_in_fp32(monkeypatch, tp, weight_after_fc2):
+    """EP=1, ETP=TP>1 on sm90: the routed expert binding finishes FC1's input-gradient leaf tree over the group in
+    FP32 (``dgrad_group``) and the routed x takes no tp_copy, instead of tp_copy summing per-rank BF16 roots."""
+    from isoexec.ops.moe import expert_parallel
+
+    monkeypatch.setattr(_dispatch, "ARCH", "sm90")
+    seen = {}
+    real = expert_parallel.expert_reduce
+
+    def spy(inner, **kw):
+        seen.update(kw)
+        return real(inner, **kw)
+
+    monkeypatch.setattr(expert_parallel, "expert_reduce", spy)
+    one, tp_group = dist.ProcessGroup(0, 1), dist.ProcessGroup(1, tp)
+    groups = SimpleNamespace(tp=tp_group, ep=one, dp=one, pp=one, cp=one, expt_tp=tp_group)
+    placement = _binding.placement_from_groups(groups)
+    target = _graph_module(inn.MoE(hidden=8, num_experts=4, top_k=2, intermediate=16, shared_intermediate=4,
+                                   weight_after_fc2=weight_after_fc2), "x")
+    _binding.bind_trainer_ops(target, tp_group=tp_group, placement=placement)
+
+    experts = target.layer.slots.resolved()["expert_mlp"]
+    assert experts.inputs["etp"] == tp and experts.inputs["dgrad"] == "etp_leaf_tree_fp32"
+    assert experts.inputs["seams"] == ("n_leaves", "dgrad_group")
+    assert seen["x_tp_copy"] is False and seen["tp_copy"] is not None  # probs still take tp_copy (FP32)
 
 
 def test_ep_etp_refuses_weights_before_fc2_and_engines(monkeypatch):

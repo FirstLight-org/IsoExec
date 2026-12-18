@@ -39,7 +39,7 @@ def test_equal_counts_pass_on_every_rank(tmp_path, counts):
     assert _run(tmp_path, counts) == [("ok", counts[0])] * len(counts)
 
 
-@pytest.mark.parametrize("counts", [(2, 3), (4, 4, 5, 4), (1, 0, 1)])
+@pytest.mark.parametrize("counts", [(2, 3), (4, 3), (4, 4, 5, 4), (1, 0, 1)])
 def test_unequal_counts_are_refused_by_every_rank_with_the_same_message(tmp_path, counts):
     results = _run(tmp_path, counts)
     assert {kind for kind, _ in results} == {"refused"}
