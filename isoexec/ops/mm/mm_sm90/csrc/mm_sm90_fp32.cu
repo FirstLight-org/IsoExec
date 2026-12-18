@@ -289,30 +289,35 @@ static PFN_cuTensorMapEncodeTiled_v12000 encode_fn() {
   return fn;
 }
 
-static CUtensorMap map2(const float* p, int rows, int K, int64_t ld, int box_k, int box_rows, CUtensorMapSwizzle sw) {
+// ld: the row pitch in elements; bf16: the elements are BF16 (2 bytes), else FP32.
+static CUtensorMap map2(const void* p, int rows, int K, int64_t ld, int box_k, int box_rows, CUtensorMapSwizzle sw,
+                        bool bf16 = false) {
   CUtensorMap m;
-  cuuint64_t dims[2] = {cuuint64_t(K), cuuint64_t(rows)}, str[1] = {cuuint64_t(ld) * 4};
+  cuuint64_t dims[2] = {cuuint64_t(K), cuuint64_t(rows)}, str[1] = {cuuint64_t(ld) * (bf16 ? 2 : 4)};
   cuuint32_t box[2] = {cuuint32_t(box_k), cuuint32_t(box_rows)}, es[2] = {1, 1};
-  const CUresult r = encode_fn()(&m, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2, const_cast<float*>(p), dims, str, box, es,
-                                 CU_TENSOR_MAP_INTERLEAVE_NONE, sw, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
-                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  const CUresult r = encode_fn()(&m, bf16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 2,
+                                 const_cast<void*>(p), dims, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, sw,
+                                 CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
   TORCH_CHECK(r == CUDA_SUCCESS, "cuTensorMapEncodeTiled failed: ", int(r));
   return m;
 }
 
-template <int RW, int LW, int LC, int BN, int ST>
-static void launch(const float* a, int64_t lda, const float* w, int64_t ldw, float* c, int64_t ldc, float* ws, int* tk,
+// AB: a is BF16 (the kernel widens it exactly and leaves out the steps whose A part is +0: the bits of the FP32-A
+// kernel on a.float(), see mm_sm90_fp32x3.cuh "BF16 A").
+template <int RW, int LW, int LC, int BN, int ST, bool AB>
+static void launch(const void* a, int64_t lda, const float* w, int64_t ldw, float* c, int64_t ldc, float* ws, int* tk,
                    int M, int N, int K, cudaStream_t s) {
-  using G = Cfg<RW, LW, LC, BN, ST>;
-  const CUtensorMap ta = map2(a, M, K, lda, 32, G::BM, CU_TENSOR_MAP_SWIZZLE_128B);
+  using G = Cfg<RW, LW, LC, BN, ST, AB>;
+  const CUtensorMap ta = map2(a, M, K, lda, AB ? 64 : 32, G::BM, CU_TENSOR_MAP_SWIZZLE_128B, AB);
   const CUtensorMap tw = map2(w, N, K, ldw, 64, BN, CU_TENSOR_MAP_SWIZZLE_NONE);
   static const bool attr = [] {
-    cudaFuncSetAttribute(router_x3_kernel<RW, LW, LC, BN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, G::SMEM);
+    cudaFuncSetAttribute(router_x3_kernel<RW, LW, LC, BN, ST, AB>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                         G::SMEM);
     return true;
   }();
   (void)attr;
   dim3 grid(N / BN, (M + G::BM - 1) / G::BM, LC);
-  router_x3_kernel<RW, LW, LC, BN, ST><<<grid, G::NT, G::SMEM, s>>>(ta, tw, c, ldc, ws, tk, M, N, K);
+  router_x3_kernel<RW, LW, LC, BN, ST, AB><<<grid, G::NT, G::SMEM, s>>>(ta, tw, c, ldc, ws, tk, M, N, K);
 }
 
 // (RW, LW, LC, BN, STAGES): row warpgroups, lane warpgroups, lane CTAs, tile columns, pipeline stages.
@@ -344,26 +349,30 @@ static void launch(const float* a, int64_t lda, const float* w, int64_t ldw, flo
 #define ISOEXEC_X3_INFO(RW, LW, LC, BN, ST) {RW, LW, LC, BN, ST},
 static const int kInfo[][5] = {ISOEXEC_MM_SM90_X3_CONFIGS(ISOEXEC_X3_INFO)};
 static constexpr int kNum = sizeof(kInfo) / sizeof(kInfo[0]);
-using LaunchFn = void (*)(const float*, int64_t, const float*, int64_t, float*, int64_t, float*, int*, int, int, int,
+using LaunchFn = void (*)(const void*, int64_t, const float*, int64_t, float*, int64_t, float*, int*, int, int, int,
                           cudaStream_t);
-#define ISOEXEC_X3_FN(RW, LW, LC, BN, ST) &launch<RW, LW, LC, BN, ST>,
+#define ISOEXEC_X3_FN(RW, LW, LC, BN, ST) &launch<RW, LW, LC, BN, ST, false>,
+#define ISOEXEC_X3_FN_AB(RW, LW, LC, BN, ST) &launch<RW, LW, LC, BN, ST, true>,
 static const LaunchFn kFn[] = {ISOEXEC_MM_SM90_X3_CONFIGS(ISOEXEC_X3_FN)};
+static const LaunchFn kFnAB[] = {ISOEXEC_MM_SM90_X3_CONFIGS(ISOEXEC_X3_FN_AB)};
 
-// out[M, N] = a[M, K] @ w[N, K]^T by the x3 program. ws: >= LC * M * N fp32 (unused at LC = 1); tickets: >= the
-// launch's output tiles of int32, zero on entry and left zero.
+// out[M, N] = a[M, K] @ w[N, K]^T by the x3 program; a is FP32, or BF16 (its exact FP32 values, loaded as BF16).
+// ws: >= LC * M * N fp32 (unused at LC = 1); tickets: >= the launch's output tiles of int32, zero on entry and left
+// zero.
 void run(torch::Tensor a, torch::Tensor w, torch::Tensor out, torch::Tensor ws, torch::Tensor tickets, int64_t cfg) {
   TORCH_CHECK(cfg >= 0 && cfg < kNum, "x3 router config out of range");
-  TORCH_CHECK(a.scalar_type() == torch::kFloat32 && w.scalar_type() == torch::kFloat32 &&
+  const bool ab = a.scalar_type() == torch::kBFloat16;
+  TORCH_CHECK((ab || a.scalar_type() == torch::kFloat32) && w.scalar_type() == torch::kFloat32 &&
                   out.scalar_type() == torch::kFloat32 && ws.scalar_type() == torch::kFloat32 &&
                   tickets.scalar_type() == torch::kInt32,
-              "fp32 operands, output and workspace; int32 tickets");
+              "fp32 (or bf16 a) operands, fp32 output and workspace; int32 tickets");
   TORCH_CHECK(a.dim() == 2 && w.dim() == 2 && out.dim() == 2 && a.size(1) == w.size(1) &&
                   out.size(0) == a.size(0) && out.size(1) == w.size(0),
               "a[M, K], w[N, K], out[M, N]");
   const int M = a.size(0), N = w.size(0), K = a.size(1);
   const int lc = kInfo[cfg][2], bn = kInfo[cfg][3], bm = 64 * kInfo[cfg][0];
   TORCH_CHECK(K % 1024 == 0 && K > 0 && N % bn == 0, "x3 router: K % 1024 == 0 and N % BN == 0");
-  TORCH_CHECK(a.stride(1) == 1 && w.stride(1) == 1 && out.stride(1) == 1 && a.stride(0) % 4 == 0 &&
+  TORCH_CHECK(a.stride(1) == 1 && w.stride(1) == 1 && out.stride(1) == 1 && a.stride(0) % (ab ? 8 : 4) == 0 &&
                   w.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(a.data_ptr()) % 16 == 0 &&
                   reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
               "x3 router: unit inner strides, 16-byte aligned rows");
@@ -371,8 +380,9 @@ void run(torch::Tensor a, torch::Tensor w, torch::Tensor out, torch::Tensor ws, 
   const int64_t tiles = int64_t(N / bn) * ((M + bm - 1) / bm);
   TORCH_CHECK(lc == 1 || (ws.numel() >= int64_t(lc) * M * N && tickets.numel() >= tiles), "x3 router workspace");
   const at::cuda::CUDAGuard guard(a.device());
-  kFn[cfg](a.data_ptr<float>(), a.stride(0), w.data_ptr<float>(), w.stride(0), out.data_ptr<float>(), out.stride(0),
-           ws.data_ptr<float>(), tickets.data_ptr<int>(), M, N, K, at::cuda::getCurrentCUDAStream());
+  (ab ? kFnAB : kFn)[cfg](a.data_ptr(), a.stride(0), w.data_ptr<float>(), w.stride(0), out.data_ptr<float>(),
+                          out.stride(0), ws.data_ptr<float>(), tickets.data_ptr<int>(), M, N, K,
+                          at::cuda::getCurrentCUDAStream());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

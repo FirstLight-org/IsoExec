@@ -1,6 +1,6 @@
 // FP32 mm on sm90 tensor cores: the MoE router's route_score_fp32 (ops/moe/spec.ROUTER_DTYPE = "fp32").
 //
-// The program, for every output element C[m, n] = sum_k A[m, k] * W[n, k] (K a multiple of 512):
+// The program, for every output element C[m, n] = sum_k A[m, k] * W[n, k] (K a multiple of 1024):
 //
 //   split   every FP32 operand x is cut EXACTLY into three bf16 parts: h = rz(x), m = rz(x - h), l = rz(x - h - m)
 //           (cvt.rz.bf16x2.f32, an exact sub.rn.f32 of the widened part, again, again). h + m + l == x for every
@@ -17,6 +17,20 @@
 // (alloy reducer x3_wgmma_bf16_lanes8, isoexec_schedule/gemm_sm90/region.py). Nothing a launch chooses enters
 // the arithmetic of an element: the tile (RW, BN), the lane warpgroups (LW) and the lane CTAs (LC) only decide
 // WHO computes which lane of which output, never which terms a lane takes or in which order.
+//
+// BF16 A (AB = true). The router's A operand is the BF16 hidden state: its FP32 value IS the BF16 value, so its
+// split is h = the value, m = l = +0 (NaN when the value is not finite). The AB kernels load A as BF16 (one SW128
+// box of 64 columns instead of two of 32 FP32 columns: no FP32 copy of A is ever made), widen each pair exactly
+// (cvt.f32.bf16), run the same split3 and issue 4 of the 9 steps of a block, in the same order (X3_ORDER_AB):
+//   F(2,2)                 A's l part: +0 for every finite element, NaN otherwise. Kept so that a lane starts with
+//                          the same fresh step as the 9-step program and a non-finite A poisons its row as there.
+//   F(0,2) F(0,1) F(0,0)   A's h part (the value) against W's l, m, h.
+// The 5 steps left out, F(2,1) F(1,2) F(2,0) F(1,1) F(1,0), have an all-(+0) A operand on finite data (NaN rows are
+// NaN already after F(2,2)). That such a step returns its accumulator is a property of the wgmma K16 step, measured
+// rather than derived (it also never returns -0, so no zero changes sign): the BF16-A kernel is checked bit for
+// bit against the FP32-A kernel on a.float() at every configuration and M bucket, on random data, on rows and
+// weights of signed zeros in every combination, and on inf / NaN (tests/test_fp32_tiles_gpu.py). The lanes, the
+// units and the fold are unchanged, so the reduction schedule is the same.
 //
 // Execution. A CTA owns BM = 64 RW rows x BN columns and the lanes [z LPC, (z + 1) LPC) of them (LPC = 8 / LC,
 // z = blockIdx.z). In its producer warpgroup one thread issues the TMA loads of the A tile (two SW128 boxes of
@@ -56,6 +70,16 @@ __device__ __forceinline__ void split3(float x0, float x1, uint32_t& h, uint32_t
       "cvt.rz.bf16x2.f32 %2, r1, r0; }"
       : "=r"(h), "=r"(m), "=r"(l)
       : "f"(x0), "f"(x1));
+}
+
+// The packed bf16 pair p (element 0 in the low half) -> its two FP32 values, exactly.
+__device__ __forceinline__ void widen2(uint32_t p, float& x0, float& x1) {
+  asm("{ .reg .b16 a, b;\n\t"
+      "mov.b32 {a, b}, %2;\n\t"
+      "cvt.f32.bf16 %0, a;\n\t"
+      "cvt.f32.bf16 %1, b; }"
+      : "=f"(x0), "=f"(x1)
+      : "r"(p));
 }
 
 // K-major SW128 shared operand: 128-byte rows, 8-row (1024-byte) atoms.
@@ -100,6 +124,9 @@ __device__ __forceinline__ void consumers_sync(int n) { asm volatile("bar.sync 1
 
 // The 9 steps of one K16 block, (A part, W part), 0 = h, 1 = m, 2 = l: least significant first.
 #define ISOEXEC_X3_ORDER(F) F(2, 2) F(2, 1) F(1, 2) F(2, 0) F(1, 1) F(0, 2) F(1, 0) F(0, 1) F(0, 0)
+// A BF16 A (m = l = +0 on finite data): the same order without the steps whose A part is m, and without the l
+// steps after the first (see "BF16 A" above).
+#define ISOEXEC_X3_ORDER_AB(F) F(2, 2) F(0, 2) F(0, 1) F(0, 0)
 
 template <int N>
 __device__ __forceinline__ float tree(const float* v) {
@@ -112,14 +139,14 @@ __device__ __forceinline__ float tree(const float* v) {
 constexpr int kLanes = 8;  // interleaved lanes of the reducer
 constexpr int kUnit = 64;  // terms of one lane unit = one pipeline stage (4 K16 blocks)
 
-template <int RW, int LW, int LC, int BN, int STAGES>
+template <int RW, int LW, int LC, int BN, int STAGES, bool AB = false>
 struct Cfg {
   static constexpr int LPC = kLanes / LC;  // lanes of one CTA
   static constexpr int LT = LPC / LW;      // lanes of one consumer thread
   static constexpr int BM = 64 * RW;
   static constexpr int NC = 128 * RW * LW;  // consumer threads
   static constexpr int NT = NC + 128;       // + the producer warpgroup
-  static constexpr int A_BYTES = BM * 256;  // two SW128 boxes [BM][32] fp32
+  static constexpr int A_BYTES = AB ? BM * 128 : BM * 256;  // one SW128 box [BM][64] bf16 : two [BM][32] fp32
   static constexpr int PLANE = BN * 128;    // [BN][64] bf16, SW128
   static constexpr int B_BYTES = 3 * PLANE;
   static constexpr int W_BYTES = BN * 256;  // the fp32 W tile [BN][64]
@@ -135,12 +162,12 @@ struct Cfg {
   static_assert(LW == 1 || STAGES % LW == 0, "stages per lane warpgroup");
 };
 
-template <int RW, int LW, int LC, int BN, int STAGES>
+template <int RW, int LW, int LC, int BN, int STAGES, bool AB = false>
 __global__ void __launch_bounds__(128 * RW * LW + 128)
     router_x3_kernel(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CUtensorMap tmW,
                      float* __restrict__ C, int64_t ldc, float* __restrict__ ws, int* __restrict__ tickets, int M,
                      int N, int K) {
-  using G = Cfg<RW, LW, LC, BN, STAGES>;
+  using G = Cfg<RW, LW, LC, BN, STAGES, AB>;
   extern __shared__ __align__(1024) unsigned char smem_raw[];
   unsigned char* smem =
       reinterpret_cast<unsigned char*>((reinterpret_cast<uintptr_t>(smem_raw) + 1023) & ~uintptr_t(1023));
@@ -174,7 +201,7 @@ __global__ void __launch_bounds__(128 * RW * LW + 128)
           tma2(sw, &tmW, k0, n0, wfull0 + 8 * s);
           mbar_expect(full0 + 8 * s, G::A_BYTES);
           tma2(sa, &tmA, k0, m0, full0 + 8 * s);
-          tma2(sa + G::BM * 128, &tmA, k0 + 32, m0, full0 + 8 * s);
+          if constexpr (!AB) tma2(sa + G::BM * 128, &tmA, k0 + 32, m0, full0 + 8 * s);
         }
       }
       return;
@@ -250,16 +277,26 @@ __global__ void __launch_bounds__(128 * RW * LW + 128)
         for (int i = 0; i < 4; ++i) {  // wgmma A fragment: rows g, g + 8; columns 2c, 2c + 1 (+ 8)
           const int r = row0 + 8 * (i & 1);
           const int col = kk * 16 + 2 * c + 8 * (i >> 1);
-          const int ch = col >> 2;
-          const float2 x = *reinterpret_cast<const float2*>(sa + (ch >> 3) * G::BM * 128 + r * 128 +
-                                                            (((ch & 7) ^ (r & 7)) << 4) + (col & 3) * 4);
+          float2 x;
+          if constexpr (AB) {  // 8 bf16 columns per 16-byte chunk; col is even: the pair is inside one chunk
+            widen2(*reinterpret_cast<const uint32_t*>(sa + r * 128 + (((col >> 3) ^ (r & 7)) << 4) + (col & 7) * 2),
+                   x.x, x.y);
+          } else {
+            const int ch = col >> 2;
+            x = *reinterpret_cast<const float2*>(sa + (ch >> 3) * G::BM * 128 + r * 128 +
+                                                 (((ch & 7) ^ (r & 7)) << 4) + (col & 3) * 4);
+          }
           split3(x.x, x.y, fr[fb][0][i], fr[fb][1][i], fr[fb][2][i]);
         }
         wg_fence();
 #define ISOEXEC_X3_STEP(PA, PB)                                                     \
   isoexec_x3_wgmma::Mma<BN>::run(d, fr[fb][PA], desc128(sb + (PB) * G::PLANE + kk * 32), \
                                  (first | kk | (PA != 2) | (PB != 2)) ? 1 : 0);
-        ISOEXEC_X3_ORDER(ISOEXEC_X3_STEP)
+        if constexpr (AB) {
+          ISOEXEC_X3_ORDER_AB(ISOEXEC_X3_STEP)
+        } else {
+          ISOEXEC_X3_ORDER(ISOEXEC_X3_STEP)
+        }
 #undef ISOEXEC_X3_STEP
         wg_commit();
       }

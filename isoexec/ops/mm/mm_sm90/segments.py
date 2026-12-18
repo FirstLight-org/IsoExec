@@ -175,6 +175,7 @@ class ConfigSpec:
     out_fp32: int
     levels: int
     swap: int = 0     #: 1: tokens on the wgmma N side (block_m tiles weight rows, block_n tokens)
+    stash: int = 0    #: of ``levels``, how many wait in a per-CTA global slot (cooperative tiles only)
 
 
 #: Mirrors csrc/mm_sm90_table.cuh; ops.config_ids() checks every field in both directions.
@@ -250,7 +251,7 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "pp_64x192": ConfigSpec(64, 192, 1, 1, "pingpong", 0, 0),
     "co_128x256_c12": ConfigSpec(128, 256, 1, 2, "cooperative", 0, 0),
     "co_256x128_c21": ConfigSpec(256, 128, 2, 1, "cooperative", 0, 0),
-    # round 2 (csrc TU17..TU20)
+    # token-cluster and wave-fitted tiles (csrc TU17..TU20)
     "swco_128x144_c12": ConfigSpec(128, 144, 1, 2, "cooperative", 0, 0, 1),
     "swco_128x128_c12": ConfigSpec(128, 128, 1, 2, "cooperative", 0, 0, 1),
     "swco_128x192_c12": ConfigSpec(128, 192, 1, 2, "cooperative", 0, 0, 1),
@@ -267,7 +268,7 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "ws_64x112_s6": ConfigSpec(64, 112, 1, 1, "ws", 0, 0),
     "ws_64x144_s6": ConfigSpec(64, 144, 1, 1, "ws", 0, 0),
     "ws_64x176_s5": ConfigSpec(64, 176, 1, 1, "ws", 0, 0),
-    # round 3 (csrc TU21, TU22)
+    # multicast clusters (csrc TU21, TU22) and 176-wide tiles (TU23)
     "swco_128x144_c42": ConfigSpec(128, 144, 4, 2, "cooperative", 0, 0, 1),
     "swco_128x128_c42": ConfigSpec(128, 128, 4, 2, "cooperative", 0, 0, 1),
     "swco_128x192_c42": ConfigSpec(128, 192, 4, 2, "cooperative", 0, 0, 1),
@@ -276,6 +277,30 @@ _CONFIGS: dict[str, ConfigSpec] = {
     "ws_64x96_c41": ConfigSpec(64, 96, 4, 1, "ws", 0, 0),
     "ws_64x128_c41": ConfigSpec(64, 128, 4, 1, "ws", 0, 0),
     "ws_64x144_c41": ConfigSpec(64, 144, 4, 1, "ws", 0, 0),
+    # decode-M fp32 node tiles, opt/sm90-rp-decode (csrc TU23..TU26) (narrow weight-row tiles, bounded pipeline)
+    "ws_64x16_s8_t3_f32": ConfigSpec(64, 16, 1, 1, "ws", 1, 3),
+    "ws_64x32_s8_t3_f32": ConfigSpec(64, 32, 1, 1, "ws", 1, 3),
+    "sw_64x64_s6_t3_f32": ConfigSpec(64, 64, 1, 1, "ws", 1, 3, 1),
+    "sw_64x48_s6_t3_f32": ConfigSpec(64, 48, 1, 1, "ws", 1, 3, 1),
+    "sw_64x16_s16_t3_f32": ConfigSpec(64, 16, 1, 1, "ws", 1, 3, 1),
+    "sw_64x32_s12_t3_f32": ConfigSpec(64, 32, 1, 1, "ws", 1, 3, 1),
+    "sw_64x64_s8_t3_f32": ConfigSpec(64, 64, 1, 1, "ws", 1, 3, 1),
+    # swapped fold, token tiles for M in (64, 128] and (one leaf) M in (256, 512]
+    "sw_64x96_s6_t3_f32": ConfigSpec(64, 96, 1, 1, "ws", 1, 3, 1),
+    "sw_64x128_s4_t3_f32": ConfigSpec(64, 128, 1, 1, "ws", 1, 3, 1),
+    "sw_64x128_s6_t3_f32": ConfigSpec(64, 128, 1, 1, "ws", 1, 3, 1),
+    # large-M onchip folds, opt/sm90-rp-prefill (csrc TU27..TU29) (4/8 segments per CTA): the lowest tree level in registers, the levels above it in a
+    # per-CTA global slot (``stash``)
+    "co_128x128_t2s1_f32": ConfigSpec(128, 128, 1, 1, "cooperative", 1, 2, 0, 1),
+    "co_128x128_t3s2": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3, 0, 2),
+    # pingpong fp32 roots: the epilogue of one consumer under the other's mainloop
+    "pp_128x128_f32": ConfigSpec(128, 128, 1, 1, "pingpong", 1, 0),
+    "pp_64x256_f32": ConfigSpec(64, 256, 1, 1, "pingpong", 1, 0),
+    "pp_128x128_c2_f32": ConfigSpec(128, 128, 2, 1, "pingpong", 1, 0),
+    "co_128x128_t3s1": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3, 0, 1),
+    "co_128x128_t3": ConfigSpec(128, 128, 1, 1, "cooperative", 0, 3),
+    "co_128x128_t2_f32": ConfigSpec(128, 128, 1, 1, "cooperative", 1, 2),
+    # round 4: 176-wide weight tiles (csrc TU30)
     "co_128x176": ConfigSpec(128, 176, 1, 1, "cooperative", 0, 0),
     "co_128x176_c21": ConfigSpec(128, 176, 2, 1, "cooperative", 0, 0),
 }
@@ -317,7 +342,7 @@ def tuned_table() -> dict:
         return {}
     t = json.loads(TUNED_PATH.read_text())
     out = {}
-    for kind in ("mm", "leaves", "node"):
+    for kind in ("mm", "leaves", "node", "node_f32"):
         for key, rows in t.get(kind, {}).items():
             rows = [(int(m), name) for m, name, *_ in rows
                     if parse_choice(name)[0].split(":")[-1] in _CONFIGS]  # "split:<config>": a node plan
@@ -336,15 +361,16 @@ def parse_choice(choice: str) -> tuple[str, int, int]:
     return name, int(s), int(r)
 
 
-def tuned_config(kind: str, key: tuple, M: int) -> str | None:
-    """The tuned configuration at the smallest measured M >= M (the largest measured M above the grid)."""
+def tuned_config(kind: str, key: tuple, M: int, *, beyond: bool = True) -> str | None:
+    """The tuned configuration at the smallest measured M >= M (the largest measured M above the grid, unless
+    ``beyond`` is False: then an M above the grid has no tuned answer)."""
     rows = tuned_table().get((kind, *key))
     if not rows:
         return None
     for m, name in rows:
         if M <= m:
             return name
-    return rows[-1][1]
+    return rows[-1][1] if beyond else None
 
 
 def choose_s1_config(M: int, N: int, K: int) -> str:

@@ -1,0 +1,20 @@
+{
+  "name": "node3x8-gsm8k-lowbit-reduced",
+  "nodes": 3,
+  "gpus_per_node": 8,
+  "engine": {"count": 3, "per_node": 1, "tp": 8, "ep": 8, "dp": 1},
+  "trainer": {"tp": 4, "dp": 6, "ep": 24, "etp": 1, "sequence_parallel": true,
+              "mlp_chunks_for_training": 1,
+              "recompute": false, "remove_microbatch_padding": true},
+  "shared": {"recipe": "sm100_lowbit_native", "ced_prefill": "bounded_replay"},
+  "prefix_caching": true,
+  "chunked_prefill": true,
+  "cudagraph_mode": "FULL_AND_PIECEWISE",
+  "max_cudagraph_capture_size": 128,
+  "max_model_len": 2048,
+  "max_num_batched_tokens": 4096,
+  "max_num_seqs": 128,
+  "trainer_max_tokens": 1216,
+  "workload": {"label": "reduced", "max_generate_length": 512, "max_tokens_per_microbatch": 1024,
+               "reason": "512-token responses and 1,024-token microbatches instead of the recipe's 1,024 and 1,536, so that both arms train without activation recomputation at 3x8 TP4 (SP, one MLP chunk, packed microbatches)"}
+}

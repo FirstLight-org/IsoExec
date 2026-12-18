@@ -343,8 +343,12 @@ namespace {
 void check_rows(const at::Tensor &x) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2, "logprobs_sm100_v2: expected CUDA [rows, V]");
   TORCH_CHECK(x.dtype() == at::kFloat || x.dtype() == at::kBFloat16, "logprobs_sm100_v2: fp32/bf16 rows");
-  TORCH_CHECK(x.size(0) <= 1 || x.size(1) == 0 || x.stride(1) == 1, "logprobs_sm100_v2: row stride(1) must be 1");
+  // Every kernel addresses x + row * stride(0) + column with 16-byte loads: the column stride must be 1 for a
+  // single row too, and every row (not only the first) must start on a 16-byte boundary.
+  TORCH_CHECK(x.size(1) <= 1 || x.stride(1) == 1, "logprobs_sm100_v2: row stride(1) must be 1");
   TORCH_CHECK(uintptr_t(x.data_ptr()) % 16 == 0, "logprobs_sm100_v2: rows must be 16-byte aligned");
+  TORCH_CHECK(x.size(0) <= 1 || (x.stride(0) * int64_t(x.element_size())) % 16 == 0,
+              "logprobs_sm100_v2: row stride(0) must be a multiple of 16 bytes");
 }
 
 const float *temp_ptr(const c10::optional<at::Tensor> &temperature) {
@@ -436,7 +440,7 @@ void write_rows_cuda(at::Tensor out, const at::Tensor &x, const at::Tensor &rM, 
   int rows = x.size(0), V = x.size(1);
   if (rows == 0)
     return;
-  TORCH_CHECK(out.dtype() == at::kFloat && (rows <= 1 || out.stride(1) == 1) &&
+  TORCH_CHECK(out.dtype() == at::kFloat && (V <= 1 || out.stride(1) == 1) &&
                   uintptr_t(out.data_ptr()) % 16 == 0,
               "logprobs_sm100_v2: out must be aligned fp32 rows");
   int L = V / G;
@@ -495,7 +499,7 @@ void grad_rows_cuda(at::Tensor dx, const at::Tensor &x, const at::Tensor &lse, c
   int rows = x.size(0), V = x.size(1);
   if (rows == 0)
     return;
-  TORCH_CHECK((rows <= 1 || dx.stride(1) == 1) && uintptr_t(dx.data_ptr()) % 16 == 0,
+  TORCH_CHECK((V <= 1 || dx.stride(1) == 1) && uintptr_t(dx.data_ptr()) % 16 == 0,
               "logprobs_sm100_v2: dx layout");
   int L = V / leaves_local;
   bool xbf = x.dtype() == at::kBFloat16, obf = dx.dtype() == at::kBFloat16;

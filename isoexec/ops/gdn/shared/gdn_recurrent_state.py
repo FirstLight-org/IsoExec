@@ -30,11 +30,11 @@ def _slot_map_size() -> int:
     v = os.environ.get(_SLOT_MAP_ENV)
     if v:
         return int(v)
-    # CPR_MIN_PAGES shrinks the page size, multiplying vLLM's block-id space; every id the mamba
-    # group hands a live request must still fit this map (out-of-range live ids raise in _assign).
-    from isoexec.ops.gdn.shared.gdn_ops import gdn_cpr_min_pages
-
-    return (1 << 20) if gdn_cpr_min_pages() else 65536
+    # CPR_MIN_PAGES shrinks the page size, multiplying vLLM's block-id space; every id the mamba group hands a
+    # live request must fit this map (out-of-range live ids raise in _assign). The engine grows it to vLLM's
+    # resolved block count before capture (runtimes/vllm/gdn_slot_map.py -> finalize_slot_map), so the initial
+    # reservation need not guess that space: a 1 << 20 guess held 8 MiB per GDN layer inside the KV budget.
+    return 65536
 
 
 # Chunked-prefill resume, default off. The signal is a slot already present in ``self._slot2row``
@@ -294,10 +294,7 @@ class RecurrentGDN:
 
             # fp32, not bf16: prefill->decode chaining rests on the state surviving the round trip
             # through memory unchanged, and bf16 would round it at every such boundary.
-            self._publish(
-                "ssm_state",
-                torch.zeros(rows, num_v_heads, head_v_dim, head_k_dim, dtype=torch.float32, device=device),
-            )
+            self._publish("ssm_state", self._initial_ssm_state(rows, num_v_heads, head_v_dim, head_k_dim, device))
             self._publish("conv_state", torch.zeros(rows, D, W - 1, dtype=dtype, device=device))
 
             # Engine slot id -> our row; unknown slots map to row 0. The host may
@@ -331,6 +328,13 @@ class RecurrentGDN:
         self.num_v_heads = num_v_heads
         self.head_v_dim = head_v_dim
         self.activation = activation
+
+    def _initial_ssm_state(self, rows: int, num_v_heads: int, head_v_dim: int, head_k_dim: int,
+                           device) -> torch.Tensor:
+        """The private pool's state tensor: fp32 ``[rows, Hv, V, K]``. A provider that replaces it with its own
+        record pool right after this constructor returns overrides this to allocate nothing, so the replaced
+        buffer is never allocated (a freed buffer the size of the pool, per layer, fragments the allocator)."""
+        return torch.zeros(rows, num_v_heads, head_v_dim, head_k_dim, dtype=torch.float32, device=device)
 
     def _publish(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         """Set ``self.<name> = tensor`` and tell the owner, if there is one.

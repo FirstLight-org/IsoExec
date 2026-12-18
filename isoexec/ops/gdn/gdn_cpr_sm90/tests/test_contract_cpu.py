@@ -81,7 +81,7 @@ def test_state_and_pack_validation():
 @pytest.mark.parametrize("n,length,hv,want", [
     (4, 2048, 8, 0), (16, 512, 3, 0), (16, 512, 4, 2), (16, 512, 6, 2),
     (64, 320, 8, 2), (128, 160, 8, 2), (256, 80, 8, 2),
-    (128, 64, 8, 0), (512, 40, 8, 0), (16, 2048, 8, 0),
+    (128, 64, 8, 0), (512, 40, 8, 0), (16, 2048, 8, 2), (16, 4096, 4, 0), (64, 4096, 16, 2),
 ])
 def test_prefill_crossover(n, length, hv, want):
     cu = torch.arange(n + 1, dtype=torch.int32) * length

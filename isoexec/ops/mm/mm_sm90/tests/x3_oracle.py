@@ -6,7 +6,7 @@ alignment exponent of a term is its nominal exponent (operand exponent fields su
 every term truncated toward zero to a multiple of 2^(emax - 25); the exact sum converted to binary32 toward zero;
 an exact zero is +0. Finite operands only (NaN/Inf are not modelled here).
 
-Validated against the Alloy Hopper model (project-x alloy.ptx.hopper_mma.step, itself fit to H100 on 5.48M words):
+Validated against the Alloy Hopper model (alloy.ptx.hopper_mma.step, itself fit to H100 on 5.48M words):
 0 mismatches on 300 random single steps (fresh and accumulating), split exactness confirmed."""
 import torch
 

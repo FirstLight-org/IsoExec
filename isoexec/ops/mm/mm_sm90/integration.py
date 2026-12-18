@@ -75,13 +75,15 @@ def install_mm_sm90(*, force: bool = False) -> bool:
             _STATS["served"] += 1
             return mm_ops.mm_sm90(a, b)
         if bias is None and fp32_tiles.supported(a, b):
-            # fp32 (the MoE router): FP32 operands, one ascending FFMA chain per output (never TF32)
+            # fp32 (the MoE router): FP32 operands, x3 at the router's shapes, else one FFMA chain (never TF32)
             _STATS["served_fp32"] += 1
             return fp32_tiles.mm_fp32(a, b)
         _STATS["declined"] += 1
         return below(a, b, bias=bias)
 
     matmul_persistent_sm90._isoexec_sm90_segtree = True
+    #: ``matmul_persistent(a bf16, b fp32)`` is ``matmul_persistent(a.float(), b)``, bit for bit (fp32_tiles).
+    matmul_persistent_sm90._isoexec_fp32_bf16_a = True
     V._isoexec_stock_matmul_persistent = stock
     V.matmul_persistent = matmul_persistent_sm90
     _WRAPPER = matmul_persistent_sm90

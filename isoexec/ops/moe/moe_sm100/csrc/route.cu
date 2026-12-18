@@ -962,6 +962,89 @@ __global__ void combine_kernel(const float *__restrict__ rows,
     dst[i] = cast<T>(acc[i]);
 }
 
+// ----------------------------------------------------------------- combine_lowbit ---
+// The canonical low-bit MegaMoE combine, instruction for instruction: live slots in ascending (expert id, slot),
+// acc = fma.rn.ftz(w, y, acc) from +0, then bf16(__fadd_rn(bf16(acc), shared)).
+__device__ __forceinline__ float fma_rn_ftz(float a, float b, float c) {
+  float d;
+  asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
+  return d;
+}
+
+template <int KT>
+__global__ void combine_lowbit_kernel(const __nv_bfloat16 *__restrict__ rows,
+                                      const int *__restrict__ index, const int *__restrict__ ids,
+                                      int64_t ids_stride, const float *__restrict__ weights,
+                                      int64_t w_stride, const __nv_bfloat16 *__restrict__ shared,
+                                      __nv_bfloat16 *__restrict__ out, int hidden) {
+  const int token = blockIdx.x;
+  const int col = (blockIdx.y * 256 + threadIdx.x) * 4;   // hidden % 4 == 0 (host-checked): 8-byte loads
+  if (col >= hidden)
+    return;
+  int key[KT];
+  bool live[KT];
+#pragma unroll
+  for (int s = 0; s < KT; ++s) {
+    key[s] = ids[int64_t(token) * ids_stride + s];
+    live[s] = key[s] >= 0;
+  }
+  float v[KT][4], w[KT];
+  int rank[KT];
+#pragma unroll
+  for (int s = 0; s < KT; ++s) {
+    int r = 0;
+#pragma unroll
+    for (int q = 0; q < KT; ++q)
+      r += (live[q] && (key[q] < key[s] || (key[q] == key[s] && q < s))) ? 1 : 0;
+    rank[s] = r;
+    w[s] = live[s] ? weights[int64_t(token) * w_stride + s] : 0.f;
+    if (live[s]) {
+      const uint2 q = *reinterpret_cast<const uint2 *>(
+          rows + int64_t(index[int64_t(token) * KT + s]) * hidden + col);
+      const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&q.x));
+      const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&q.y));
+      v[s][0] = a.x, v[s][1] = a.y, v[s][2] = b.x, v[s][3] = b.y;
+    } else {
+      v[s][0] = v[s][1] = v[s][2] = v[s][3] = 0.f;
+    }
+  }
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};                    // +0
+#pragma unroll
+  for (int p = 0; p < KT; ++p) {
+    bool take = false;
+    float wp = 0.f, vp[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < KT; ++s) {
+      if (live[s] && rank[s] == p) {
+        take = true;
+        wp = w[s];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          vp[i] = v[s][i];
+      }
+    }
+    if (take) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        acc[i] = fma_rn_ftz(wp, vp[i], acc[i]);
+    }
+  }
+  const uint2 sq = *reinterpret_cast<const uint2 *>(shared + int64_t(token) * hidden + col);
+  const float2 sa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&sq.x));
+  const float2 sb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&sq.y));
+  const float sh[4] = {sa.x, sa.y, sb.x, sb.y};
+  float res[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    res[i] = __fadd_rn(__bfloat162float(__float2bfloat16_rn(acc[i])), sh[i]);
+  const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(res[0], res[1]));
+  const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(res[2], res[3]));
+  uint2 o;
+  o.x = *reinterpret_cast<const uint32_t *>(&lo);
+  o.y = *reinterpret_cast<const uint32_t *>(&hi);
+  *reinterpret_cast<uint2 *>(out + int64_t(token) * hidden + col) = o;
+}
+
 } // namespace
 
 // ----------------------------------------------------------------------- host ---
@@ -1261,6 +1344,48 @@ void combine_cuda(const at::Tensor &rows, const at::Tensor &order, at::Tensor ou
   }
 #undef COMBINE
 #undef COMBINE_K
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void combine_lowbit_cuda(const at::Tensor &rows, const at::Tensor &index, const at::Tensor &ids,
+                         const at::Tensor &weights, const at::Tensor &shared, at::Tensor out) {
+  const c10::cuda::CUDAGuard guard(rows.device());
+  TORCH_CHECK(rows.scalar_type() == at::kBFloat16 && rows.dim() == 2 && rows.is_contiguous(),
+              "combine_lowbit: rows must be contiguous bf16 [N, H]");
+  TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.dim() == 2 && out.is_contiguous() &&
+                  shared.scalar_type() == at::kBFloat16 && shared.is_contiguous() &&
+                  shared.sizes() == out.sizes() && out.size(1) == rows.size(1) && out.size(1) % 4 == 0,
+              "combine_lowbit: shared / out must be contiguous bf16 [T, H], H a multiple of 4");
+  const int64_t tokens = out.size(0), topk = index.size(1);
+  TORCH_CHECK(index.scalar_type() == at::kInt && index.dim() == 2 && index.is_contiguous() &&
+                  index.size(0) == tokens,
+              "combine_lowbit: index must be contiguous int32 [T, k]");
+  TORCH_CHECK(ids.scalar_type() == at::kInt && ids.dim() == 2 && ids.size(0) == tokens &&
+                  ids.size(1) >= topk && ids.stride(1) == 1,
+              "combine_lowbit: ids must be int32 [T, >= k] with unit column stride");
+  TORCH_CHECK(weights.scalar_type() == at::kFloat && weights.dim() == 2 && weights.size(0) == tokens &&
+                  weights.size(1) >= topk && weights.stride(1) == 1,
+              "combine_lowbit: weights must be fp32 [T, >= k] with unit column stride");
+  if (!out.numel())
+    return;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int hidden = int(out.size(1));
+  dim3 grid(tokens, (hidden + 1023) / 1024);
+#define COMBINE_LOWBIT(KT)                                                                   \
+  combine_lowbit_kernel<KT><<<grid, 256, 0, stream>>>(                                       \
+      reinterpret_cast<const __nv_bfloat16 *>(rows.data_ptr()), index.data_ptr<int>(),      \
+      ids.data_ptr<int>(), ids.stride(0), weights.data_ptr<float>(), weights.stride(0),     \
+      reinterpret_cast<const __nv_bfloat16 *>(shared.data_ptr()),                           \
+      reinterpret_cast<__nv_bfloat16 *>(out.data_ptr()), hidden)
+  switch (topk) {
+  case 1: COMBINE_LOWBIT(1); break;
+  case 2: COMBINE_LOWBIT(2); break;
+  case 4: COMBINE_LOWBIT(4); break;
+  case 6: COMBINE_LOWBIT(6); break;
+  case 8: COMBINE_LOWBIT(8); break;
+  default: TORCH_CHECK(false, "combine_lowbit: top-k ", topk, " is not instantiated (1, 2, 4, 6, 8)");
+  }
+#undef COMBINE_LOWBIT
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

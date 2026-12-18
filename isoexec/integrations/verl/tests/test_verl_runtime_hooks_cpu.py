@@ -14,7 +14,7 @@ from isoexec.runtimes.vllm import vllm_patches as patches
 @pytest.fixture(autouse=True)
 def reset_v2_census(monkeypatch):
     monkeypatch.setattr(patches, "_V2_STATE",
-                        {"calls": 0, "full_rows": 0, "rowinv_owned": 0, "incumbent": 0, "partial": 0, "reported": 0})
+                        {"calls": 0, "full_rows": 0, "token_rows": 0, "rowinv_owned": 0, "incumbent": 0, "partial": 0, "reported": 0})
 
 
 def _full_ids(sampled: torch.Tensor, vocab: int) -> torch.Tensor:
@@ -51,6 +51,46 @@ def test_v2_sampled_token_gather_uses_the_full_row_producer():
         lambda *a, **k: rows, lambda v: v, lambda: None)
     assert torch.equal(wrapped(logits, ids), rows.gather(-1, ids))
     assert patches._V2_STATE["rowinv_owned"] == 1 and patches._V2_STATE["partial"] == 0
+
+
+def test_v2_token_producer_serves_without_the_full_row():
+    """With the arch's token producer, the hook returns its [N, K] columns and never writes the full row."""
+    logits = torch.randn(3, 11)
+    rows = torch.log_softmax(logits.double(), dim=-1).float()
+    ids = _full_ids(torch.tensor([1, 4, 9]), 11)[:, :4]
+    seen = {}
+
+    def token(value, token_ids, *, src_dtype, reference, temperature):
+        seen.update(value=value, ids=token_ids, temperature=temperature)
+        return rows.gather(-1, token_ids)
+
+    wrapped = patches._make_vllm_v2_token_logprobs(
+        lambda *_: pytest.fail("vLLM's kernel must not run"),
+        lambda *a, **k: pytest.fail("the full row must not be written"), lambda v: v, lambda: None, token)
+    assert torch.equal(wrapped(logits, ids), rows.gather(-1, ids))
+    assert seen["value"] is logits and seen["ids"] is ids and seen["temperature"] is None
+    assert patches._V2_STATE["rowinv_owned"] == 1 and patches._V2_STATE["token_rows"] == 3
+    assert patches._V2_STATE["full_rows"] == 0
+
+
+def test_v2_token_producer_decline_falls_back_to_the_full_row():
+    logits = torch.randn(2, 8)
+    rows = torch.log_softmax(logits.double(), dim=-1).float()
+    ids = torch.tensor([[3], [5]])
+    wrapped = patches._make_vllm_v2_token_logprobs(
+        lambda *_: pytest.fail("vLLM's kernel must not run"), lambda *a, **k: rows, lambda v: v, lambda: None,
+        lambda *a, **k: None)
+    assert torch.equal(wrapped(logits, ids), rows.gather(-1, ids))
+    assert patches._V2_STATE["full_rows"] == 2 and patches._V2_STATE["token_rows"] == 0
+
+
+def test_v2_token_producer_wrong_shape_is_refused():
+    logits = torch.randn(2, 8)
+    wrapped = patches._make_vllm_v2_token_logprobs(
+        lambda *_: None, lambda *a, **k: None, lambda v: v, lambda: None,
+        lambda *a, **k: torch.zeros(2, 8))
+    with pytest.raises(RuntimeError, match="token producer"):
+        wrapped(logits, torch.tensor([[3], [5]]))
 
 
 def test_v2_malformed_gather_and_decline_keep_vllm_kernel():
