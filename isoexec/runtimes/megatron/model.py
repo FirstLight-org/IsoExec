@@ -34,6 +34,7 @@ from ._binding import (
     bind_trainer_ops,
     placement_from_groups,
     set_expert_parallel_attributes,
+    set_mlp_chunks,
     set_partial_gradient_sums,
     set_sequence_parallel_attributes,
     set_tensor_parallel_attributes,
@@ -200,8 +201,9 @@ class MegatronModel(MegatronModule):
         placement = (placement_from_groups(pg_collection, sp=sp, has_moe=has_moe)
                      if has_moe or cp > 1 or bound else None)
         self.placement = placement
-        # Expert tensors split over ETP, which is TP at EP=1 and one at EP>1.
+        # Expert tensors split over ETP: TP at EP=1; Megatron's expert-tensor group (1 or more) at EP>1.
         self._etp_size = tp_size if placement is None else placement.etp.size
+        self._etp_rank = pg_collection.tp.rank() if placement is None else placement.etp.rank
         shard_parameter_shapes(self.graph_module, tp_size=tp_size, side="trainer", etp_size=self._etp_size)
         set_local_dims(self.graph_module, tp_size=tp_size)
         set_head_output_shape(self.graph_module)
@@ -225,6 +227,8 @@ class MegatronModel(MegatronModule):
         # TODO(jiangjiawei1103): Review binding details.
         bind_trainer_ops(self.graph_module, tp_group=pg_collection.tp, sp=sp, placement=placement,
                          cp_layout=self.cp_layout or "contiguous")
+        # Megatron's mlp_chunks_for_training, run by the components themselves (exactly that many chunks per call)
+        self.mlp_chunks = set_mlp_chunks(self.graph_module, getattr(config, "mlp_chunks_for_training", 1) or 1)
         if cp_bind_group is not None:
             from isoexec.runtimes.context_parallel import dist_transport_factory
 
@@ -253,8 +257,10 @@ class MegatronModel(MegatronModule):
         self._host_buffers, self._host_buffer_names = node_shared_host_buffers(
             self.graph_module, host_resident, checkpoint=checkpoint_path, pg_collection=pg_collection)
         lap("model_init.host_segment")
-        if tp_size > 1:
+        if tp_size > 1 or self._etp_size > 1:
+            # At TP=1 with ETP>1 only the expert shards split; marking the dense tensors too is inert at TP=1.
             set_tensor_parallel_attributes(self.graph_module)
+        if tp_size > 1:
             self.partial_gradient_sums = tuple(set_partial_gradient_sums(self.graph_module, pg_collection.tp))
         else:
             self.partial_gradient_sums = ()
@@ -500,7 +506,7 @@ class MegatronModel(MegatronModule):
         logical_names = load_weights(self.graph_module, weights, source=self.source, hf_config=self.hf_config,
                                      tp_size=tp.size(), tp_rank=tp.rank(), side="trainer",
                                      remote=self._remote_parameters | shared, aliases=self._parameter_aliases,
-                                     etp_size=self._etp_size)
+                                     etp_size=self._etp_size, etp_rank=self._etp_rank)
         # Collective: the leader publishes the copy, every rank verifies, registers it in pieces and maps it.
         if host is not None and not host.ready:
             from isoexec.core import load_timers

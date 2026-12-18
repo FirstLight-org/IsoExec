@@ -90,6 +90,19 @@ def _s_index() -> torch.Tensor:
 
 
 @lru_cache(None)
+def _s_index_on(device: torch.device) -> torch.Tensor:
+    """:func:`_s_index` on ``device``, copied once per device: a fresh host-to-device copy of a pageable host index
+    on every :attr:`CprState.S` read is a blocking copy (a host sync in the trainer's CP hand-off)."""
+    return _s_index().to(device)
+
+
+@lru_cache(None)
+def _s_inverse_on(device: torch.device) -> torch.Tensor:
+    """The inverse permutation of :func:`_s_index` on ``device`` (:meth:`CprState.set_S`), built once per device."""
+    return torch.argsort(_s_index()).to(device)
+
+
+@lru_cache(None)
 def _kb_index() -> torch.Tensor:
     """Storage offset of k^ element (i, d) in a Wide<64> image (csrc/tile.cuh): two 64-column halves of
     64 rows, chunk c of row i at chunk position c ^ (i & 7)."""
@@ -146,7 +159,7 @@ class CprState:
         csrc/state.cuh): ``sh`` = rn(S), the low 16 bits ``lo`` and a tie bit, in the A-fragment image order; this
         is the exact decode (``decode_state``). Write through :meth:`set_S`."""
         return decode_state(self._raw("sh", torch.int16), self._raw("lo", torch.int16), self._tie_bits())[
-            :, :, _s_index().to(self.data.device)].view(self.rows, self.hv, D, D)
+            :, :, _s_index_on(self.data.device)].view(self.rows, self.hv, D, D)
 
     def _raw(self, name: str, dtype) -> torch.Tensor:
         return self._section(name, D * D * 2, dtype, (D * D,))
@@ -159,7 +172,7 @@ class CprState:
 
     def set_S(self, idx, value: torch.Tensor) -> None:
         """Store fp32 [n, hv, 128, 128] ``value`` as the boundary state of rows ``idx`` (encoded, exactly)."""
-        inv = torch.argsort(_s_index()).to(self.data.device)
+        inv = _s_inverse_on(self.data.device)
         img = value.to(torch.float32).reshape(*value.shape[:-2], D * D)[..., inv]
         b, lo, tie = encode_state(img)
         self._raw("sh", torch.int16)[idx] = b
@@ -171,7 +184,7 @@ class CprState:
         """bf16 [P, hv, 128, 128]: S^ = rn(S), the operand every decode step reads (a copy; stored as the mma
         A-fragment image)."""
         raw = self._raw("sh", torch.bfloat16)
-        return raw[:, :, _s_index().to(self.data.device)].view(self.rows, self.hv, D, D)
+        return raw[:, :, _s_index_on(self.data.device)].view(self.rows, self.hv, D, D)
 
     def _image(self, name: str, index: torch.Tensor, shape) -> torch.Tensor:
         """A bf16 buffer stored as a shared-memory tile image, gathered into its logical layout (a copy)."""
@@ -228,7 +241,7 @@ class CprState:
         """Start ``slots`` at position 0 from the fp32 [n, hv, 128, 128] initial states ``S0``."""
         idx = slots.long()
         self.set_S(idx, S0)
-        self.pos[idx] = 0
+        self.pos.index_fill_(0, idx, 0)  # ``pos[idx] = 0`` would upload the scalar from pageable memory (a host sync)
 
 
 def _check_inputs(q, k, v, a, b):
@@ -604,8 +617,21 @@ def tune_decode_split(hv: int, hk: int, device=None, *, trials: int = 3, max_seq
     return table
 
 
-def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=None, split=None):
+def decode_positions(lanes, states):
+    """Each lane's position in each of ``states`` (int32 [N] per pool; 0 for NULL lanes), in one launch for all
+    pools -- the hint :func:`decode` takes as ``positions`` (the engine gets it from its ``decode_rows`` launch)."""
+    lanes = lanes.to(torch.int32).contiguous() if lanes.dtype != torch.int32 or not lanes.is_contiguous() else lanes
+    pos = [torch.empty(lanes.numel(), dtype=torch.int32, device=lanes.device) for _ in states]
+    extension().decode_positions(lanes, [s.data for s in states], pos)
+    return pos
+
+
+def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=None, split=None, positions=None):
     """One token per sequence: q/k [N, hk, 128], v [N, hv, 128], a/b [N, hv]. Returns out [N, hv, 128] bf16.
+
+    ``positions`` (optional int32 [N]): each sequence's current position as read from its input record before
+    this launch (:func:`decode_positions`, or the engine's per-step rows launch). It only shortens the kernel's
+    critical path; the kernel re-reads the record's position and traps on a mismatch, so bits never depend on it.
 
     A single launch with no workspace and no host interaction (capturable in a CUDA graph, NULL lanes
     included). When a sequence's token completes its chunk, the same launch replaces its boundary state.
@@ -624,6 +650,8 @@ def decode(q, k, v, a, b, A_log, dt_bias, state, slot_in, *, slot_out=None, out=
     split = choose_decode_split(N, hv, q.size(1)) if split is None else split
     if split not in _DECODE_SPLITS:
         raise ValueError(f"gdn_cpr_sm90: unsupported decode split {split}")
-    extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split)
+    if positions is not None:
+        positions = _check_slots("positions", positions, N, dev)   # the kernel indexes it densely
+    extension().decode(q, k, v, a, b, A, dt, state.data, slot_in, slot_out, out, SCALE, split, positions)
     _CALLS["decode"] += 1
     return out

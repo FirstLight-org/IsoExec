@@ -752,6 +752,14 @@ def compact_route_positions_topk(
     idx32 = idx.contiguous() if idx.dtype == torch.int32 else idx.contiguous().to(torch.int32)
     probs32 = probs.contiguous() if probs.dtype == torch.float32 else probs.contiguous().to(torch.float32)
     device = idx.device
+    if 0 < E <= 512 and 1 <= k <= 32 and 0 < R < 2**31 - 256 and torch.cuda.get_device_capability(device) == (9, 0):
+        # The same permutation from the windowed counting kernel (csrc/window_routes.cuh): one or two
+        # launches instead of two O(E * T * K) scans. Integer placement, the probability a select.
+        from isoexec.ops.moe.moe_sm90.ops import window_route_plan
+
+        sorted_indices, permuted_probs, _, route_expert, counts = window_route_plan(
+            idx32, probs32, E, route_expert=True)
+        return sorted_indices, route_expert, counts, permuted_probs
     counts = torch.empty(E, dtype=torch.int64, device=device)
     _route_counts_topk_kernel[(E,)](idx32, counts, T, E, K=k, BLOCK_T=_SORT_BLOCK_T, num_warps=_SORT_WARPS)
     sorted_indices = torch.empty(R, dtype=torch.int64, device=device)

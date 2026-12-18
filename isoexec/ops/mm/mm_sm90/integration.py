@@ -3,8 +3,10 @@
 The wrapper sits outermost on ``mm_batch_invariant.matmul_persistent`` -- the callable the trainer's
 ``mm`` binding (``ops/mm/trainer.mm_trainer``), the ``aten::mm`` forward scope and the engine's rebound
 batch-invariant entry points all resolve at call time -- so trainer and engine run the same kernel.
-A shape the kernel cannot express (bias, non-bf16, K % 8, strides) falls through to the chain
-beneath, decided by the shape alone and therefore identically on both sides; ``stats()`` counts it.
+An fp32 GEMM (the MoE router) runs ``fp32_tiles``: FP32 operands and accumulation (the router's declared operand
+dtype is FP32; the vendored Triton kernel would truncate it to TF32): the x3 tensor-core program (exact 3-way bf16
+split) at the router's shapes, else one ascending fma.rn.f32 chain per output; chosen by (K, N) only. Any other shape the kernel cannot express
+(bias, other dtypes, K % 8, strides) falls through to the chain beneath, decided by the shape alone and therefore identically on both sides; ``stats()`` counts it.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import torch
 from isoexec.ops.mm import mm_batch_invariant as V
 from isoexec.ops.mm import mm_runtime_seam as seam
 
+from . import fp32_tiles
 from . import ops as mm_ops
 from . import segments as seg
 from .spec import FLAG, IMPL_ID, RECIPE_VERSION
@@ -24,7 +27,7 @@ __all__ = ["install_mm_sm90", "mm_sm90_enabled", "record", "stats"]
 
 _LOG_ONCE = False
 _WRAPPER = None
-_STATS = {"served": 0, "declined": 0}
+_STATS = {"served": 0, "served_fp32": 0, "declined": 0}
 
 
 def mm_sm90_enabled() -> bool:
@@ -71,10 +74,16 @@ def install_mm_sm90(*, force: bool = False) -> bool:
         if bias is None and mm_ops.supported_shape(a, b):
             _STATS["served"] += 1
             return mm_ops.mm_sm90(a, b)
+        if bias is None and fp32_tiles.supported(a, b):
+            # fp32 (the MoE router): FP32 operands, x3 at the router's shapes, else one FFMA chain (never TF32)
+            _STATS["served_fp32"] += 1
+            return fp32_tiles.mm_fp32(a, b)
         _STATS["declined"] += 1
         return below(a, b, bias=bias)
 
     matmul_persistent_sm90._isoexec_sm90_segtree = True
+    #: ``matmul_persistent(a bf16, b fp32)`` is ``matmul_persistent(a.float(), b)``, bit for bit (fp32_tiles).
+    matmul_persistent_sm90._isoexec_fp32_bf16_a = True
     V._isoexec_stock_matmul_persistent = stock
     V.matmul_persistent = matmul_persistent_sm90
     _WRAPPER = matmul_persistent_sm90

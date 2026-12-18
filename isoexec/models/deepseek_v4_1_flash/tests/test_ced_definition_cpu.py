@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 
 import pytest
+import torch
 
 from isoexec.compiler.realization.weights import _conversion_mapping, _find_mapping, package_ignored_patterns
 from isoexec.compiler.source import ModelSource
@@ -279,11 +280,16 @@ def test_admission_names_every_refusal_and_admits_the_ced_cuts():
     admission.admit(cfg, _placement(tp=8, ep=8, side="engine"), "m")
     admission.admit(cfg, _placement(tp=1, ep=8, side="engine"), "m")
     admission.admit(cfg, _placement(tp=1, ep=8, side="trainer"), "m")       # the recipe's trainer layout
+    # the trainer's EP groups of whole TP groups (Megatron's order)
+    for tp, ep in ((4, 32), (2, 4), (4, 8), (8, 64), (2, 2), (8, 8)):
+        admission.admit(cfg, _placement(tp=tp, ep=ep, side="trainer"), "m")
     for starts in ((0, 20), (0, 2, 8, 14, 20), (0, 1), (0, 14)):
         admission.admit(cfg, _placement(tp=8, pp=len(starts), side="engine"), "m", stage_starts=starts)
     cases = [
         (admission.TP_TREE, dict(placement=_placement(tp=3))),
-        (admission.EP_GROUP, dict(placement=_placement(tp=2, ep=4))),
+        (admission.EP_GROUP, dict(placement=_placement(tp=2, ep=4, side="engine"))),
+        (admission.EP_GROUP, dict(placement=_placement(tp=4, ep=2))),     # an EP group inside a TP group
+        (admission.EP_GROUP, dict(placement=_placement(tp=4, ep=6))),     # not whole TP groups
         (admission.EP_EXPERT_SPLIT, dict(placement=_placement(ep=5, side="engine"))),
         (admission.CONTEXT_PARALLEL, dict(placement=_placement(cp=2))),
         (admission.PP_STAGES_UNDECLARED, dict(placement=_placement(pp=2))),
@@ -411,3 +417,22 @@ def test_engine_capture_hands_the_head_one_row_per_token():
     head_in = calls["head"].args[0].meta["val"]
     assert tuple(head_in.shape) == (T, model.cfg.hidden_size)
     assert tuple(calls["head"].meta["val"].shape) == (T, model.cfg.vocab_size)
+
+
+@pytest.mark.parametrize("window", [0, 1, 3, 8, 40])
+def test_window_rows_is_each_rows_truncated_window(window):
+    """``DecoderSegments.window_rows`` matches its definition (slot ``j`` of row ``r`` holds row ``r - window + 1 + j``
+    if it is in ``r``'s segment, else -1) over several segments per sequence."""
+    from isoexec.models.deepseek_v4_1_flash.program import Segment
+    cu = [0, 9, 9 + 23, 9 + 23 + 2]
+    segs = DecoderSegments([Segment(0, 0, 4), Segment(0, 4, 9), Segment(1, 0, 23), Segment(1, 5, 20),
+                            Segment(2, 1, 2)], cu)
+    got = segs.window_rows(window)
+    want = torch.full((len(segs), window), -1, dtype=torch.int64)
+    for g in range(len(segs.segments)):
+        a, z = int(segs.cu_rows[g]), int(segs.cu_rows[g + 1])
+        for r in range(a, z):
+            for j in range(window):
+                if r - window + 1 + j >= a:
+                    want[r, j] = r - window + 1 + j
+    assert got.dtype == torch.int64 and torch.equal(got, want)

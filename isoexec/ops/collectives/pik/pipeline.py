@@ -30,7 +30,7 @@ def pick_state(st, nbytes: int):
         from .owner import _State
 
         sh = _State(st.on, "nccl", st.oneshot_bytes, st.max_blocks, None)
-        for a in ("twoshot", "leaf_min_m", "node_below", "single_host", "p2p_max_bytes"):
+        for a in ("twoshot", "leaf_min_m", "node_below", "single_host", "p2p_max_bytes", "scope"):
             if hasattr(st, a):
                 setattr(sh, a, getattr(st, a))
         st._nccl_shadow = sh

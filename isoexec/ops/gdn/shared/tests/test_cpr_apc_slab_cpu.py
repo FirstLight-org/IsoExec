@@ -44,11 +44,11 @@ def test_eviction_retires_in_slots_and_tick_releases(_hooks):
     _fill(st, b"b", 2)
     _fill(st, b"c", 3)                       # evicts a (LRU): a retires in the headroom slot
     assert ("-", b"a") in _hooks and b"a" not in st and int(st.get(b"a")[1][0, 0]) == 1  # readable in grace
-    assert st.reserve() is None              # b evicted too, but both retirees still hold their slots
-    assert st.full_refusals == 1 and len(st) == 1
+    assert st.reserve() is None              # no free slot (a's retiree holds one): refused, b is NOT evicted
+    assert st.full_refusals == 1 and len(st) == 2 and st.evictions == 1
     st.tick()
-    st.tick()                                # the grace passes: the slots come back
-    assert st.get(b"a") is None and len(st._free_slots) == 2
+    st.tick()                                # the grace passes: the slot comes back
+    assert st.get(b"a") is None and len(st._free_slots) == 1
     _fill(st, b"d", 4)
     assert int(st.get(b"d")[1][0, 0]) == 4 and int(st.get(b"c")[1][0, 0]) == 3
 
@@ -79,3 +79,46 @@ def test_modes_do_not_mix():
     dyn = cs.CprBoundaryStore(10**6)
     with pytest.raises(RuntimeError):
         dyn.reserve()
+
+
+# -- a batch reserves every slot before it puts any ------------------------------------------------------------------
+
+
+def test_outstanding_reservations_count_against_live_slots():
+    """8 slots keep 1 of retirement headroom (7 live). A step that reserves for 8 new keys before its first put
+    must be refused the 8th: counting only stored checkpoints would let all 8 go live and leave no headroom."""
+    st = _store(slots=8, retire=16)
+    assert st.live_slots == 7
+    got = [st.reserve() for _ in range(8)]
+    assert [g is not None for g in got] == [True] * 7 + [False] and st.full_refusals == 1
+    for i, (slot, rec, conv) in enumerate(got[:7]):
+        assert st.put(bytes([i]), 64, rec, conv, slot=slot)
+    assert len(st) == st.live_slots == 7 and len(st._free_slots) == 1 and not st._pending
+
+
+def test_reservations_evict_only_what_the_batch_needs():
+    st = _store(slots=8, retire=16)
+    for i in range(7):
+        _fill(st, bytes([i]), i)
+    a = st.reserve()                           # 7 live + 1 pending > 7: evicts exactly one (LRU, key 0)
+    assert a is not None and st.evictions == 1 and len(st) == 6
+    assert st.reserve() is None                # no free slot: refused without losing another live checkpoint
+    assert st.evictions == 1 and len(st) == 6 and st.full_refusals == 1
+    st.unreserve(a[0])
+    assert not st._pending and len(st._free_slots) == 1
+
+
+def test_a_slot_is_put_or_unreserved_exactly_once():
+    st = _store()
+    slot, rec, conv = st.reserve()
+    st.unreserve(slot)
+    with pytest.raises(RuntimeError, match="not reserved"):
+        st.unreserve(slot)                     # twice would list the slot free twice: two checkpoints, one slot
+    with pytest.raises(RuntimeError, match="not reserved"):
+        st.put(b"k", 64, rec, conv, slot=slot)
+    slot, rec, conv = st.reserve()
+    assert st.put(b"k", 64, rec, conv, slot=slot)
+    with pytest.raises(RuntimeError, match="not reserved"):
+        st.unreserve(slot)
+    st.clear()
+    assert not st._pending and sorted(st._free_slots) == [0, 1, 2]

@@ -159,6 +159,12 @@ def _host_cu(lengths) -> torch.Tensor:
     return torch.tensor([0, *itertools.accumulate(lengths)], dtype=torch.int32)
 
 
+def _h2d(host: torch.Tensor, device) -> torch.Tensor:
+    """A small host tensor on ``device`` with no host sync: pinned, then a non-blocking copy (a non-blocking copy
+    from pageable memory may block the host; the caching host allocator keeps the pinned block until the copy ran)."""
+    return host.pin_memory().to(device, non_blocking=True)
+
+
 def _fla_final_state(saved, a, b, A_log, dt_bias, lengths, h0_fla):
     """FLA's fp32 chunk state after the last local sequence (``[HV, V, K]``), from its own recompute of w, u and the
     chunk recurrence -- exactly what ``_fla_grads``' lean recompute computes when that sequence continues into the
@@ -174,9 +180,9 @@ def _fla_final_state(saved, a, b, A_log, dt_bias, lengths, h0_fla):
     # ``chunk_indices`` (the backward's) is left alone
     pairs = torch.stack((torch.zeros(count, dtype=torch.int64, device="cpu"),
                          torch.arange(count, dtype=torch.int64, device="cpu")), 1)
-    cu = torch.tensor([0, lengths[-1]], dtype=torch.int32).to(a.device, non_blocking=True)
+    cu = _h2d(torch.tensor([0, lengths[-1]], dtype=torch.int32), a.device)
     F, cu, _, kn, v, A, _, _, _, _, beta, chunks, g = _fla_inputs(part, a[rows], b[rows], A_log, dt_bias, cu, None,
-                                                                  pairs.to(a.device, non_blocking=True))
+                                                                  _h2d(pairs, a.device))
     w, u = F.recompute_w_u_fwd(k=kn, v=v, beta=beta, A=A, g=g, cu_seqlens=cu, chunk_indices=chunks)
     initial = h0_fla.unsqueeze(0) if (h0_fla is not None and n == 1) else None
     _, _, ht = F.chunk_gated_delta_rule_fwd_h(k=kn, w=w, u=u, g=g, initial_state=initial, output_final_state=True,
@@ -206,8 +212,8 @@ class _StatefulCore(torch.autograd.Function):
                 into[0] = 0 if h0 is not None else -1
                 outof = [-1] * n
                 outof[-1] = 1 if want_last else -1
-                slot_in = torch.tensor(into, dtype=torch.int32).to(v.device, non_blocking=True)
-                slot_out = torch.tensor(outof, dtype=torch.int32).to(v.device, non_blocking=True)
+                slot_in = _h2d(torch.tensor(into, dtype=torch.int32), v.device)
+                slot_out = _h2d(torch.tensor(outof, dtype=torch.int32), v.device)
                 if h0 is not None:
                     pool.load_initial(torch.zeros(1, dtype=torch.int32, device=v.device), h0[0].unsqueeze(0))
             o, saved = ops.trainer_forward(q, k, v, a, b, A_log, dt_bias, cu_seqlens, save_states=False,

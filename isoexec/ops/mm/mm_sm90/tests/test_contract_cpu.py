@@ -44,7 +44,8 @@ def test_registered_in_the_mm_family_and_twin_proofs():
         assert (PKG.parents[3] / p).is_file(), p
 
 
-_POLICY_INPUTS = {"K", "dtype_name", "ValueError", "LEGAL_SPLITS"}
+_POLICY_INPUTS = {"K", "dtype_name", "ValueError", "LEGAL_SPLITS", "isoexec", "ops", "schedule_policy", "reduce",
+                  "G", "VERSION", "POLICY_VERSION", "REDUCER_BLOCK", "REDUCER_SHORTEST", "REDUCER_SEGMENT_CAP"}
 
 
 def test_segment_count_reads_only_K_and_dtype():
@@ -56,6 +57,22 @@ def test_segment_count_reads_only_K_and_dtype():
     for fn in (seg.segment_count_by_policy, seg.segment_count, seg.segment_k):
         params = list(inspect.signature(fn).parameters)
         assert params[0] == "K" and "N" not in params and "M" not in params, fn.__name__
+
+
+def test_bound_segments_are_the_schedule_policy():
+    """The column-parallel mm's K schedule is rule 3 of schedule_policy on the declared reducer (spec.py):
+    G segments of S terms, read off K alone -- no split-K, nothing read from M or N."""
+    from isoexec.ops import schedule_policy
+    from isoexec.ops.mm.mm_sm90 import spec
+
+    for K in (8, 72, 2048, 4096, 5120, 6144, 17408, 2056):
+        pol = schedule_policy.reduce(K, b=spec.REDUCER_BLOCK, min_segment=spec.REDUCER_SHORTEST, p=None,
+                                     max_segments=spec.REDUCER_SEGMENT_CAP)
+        assert seg.segment_count(K, "bf16") == pol.G == 1
+        assert seg.segment_k(K, "bf16") == K and pol.merge == "tree"
+        for M in (1, 64, 512, 20480):
+            for N in (128, 1536, 62080):
+                assert seg.plan_for(M, K, N, "bf16").split == pol.G
 
 
 def test_segments_are_aligned_and_divide_K():
@@ -79,24 +96,26 @@ def _compiled_table() -> dict[str, tuple]:
     """Parse csrc/mm_sm90_table.cuh without a compiler."""
     text = (PKG / "csrc" / "mm_sm90_table.cuh").read_text()
     rows = {}
-    for m in re.finditer(r"^\s*X\((\w+), (\d+), (\d+), (\d+), (\d+), (\w+), ([\w:]+), (\d), (\d), (\d), (\d+)\)",
+    for m in re.finditer(r"^\s*X\((\w+), (\d+), (\d+), (\d+), (\d+), (\w+), ([\w:]+), (\d), (\d), (\d), (\d+), (\d)\)",
                          text, re.M):
-        name, bm, bn, cm, cn, sched, ed, f32, lv, sw, _st = m.groups()
+        name, bm, bn, cm, cn, sched, ed, f32, lv, sw, _st, sx = m.groups()
         rows[name] = (int(bm), int(bn), int(cm), int(cn), {"WS": "ws", "PP": "pingpong", "CO": "cooperative"}[sched],
-                      int(f32), int(lv), int(sw), ed)
+                      int(f32), int(lv), int(sw), ed, int(sx))
     return rows
 
 
 def test_planner_mirrors_the_compiled_table_both_ways():
     rows = _compiled_table()
     assert set(rows) == set(seg._CONFIGS)
-    for name, (bm, bn, cm, cn, sched, f32, lv, sw, ed) in rows.items():
-        assert seg._CONFIGS[name] == seg.ConfigSpec(bm, bn, cm, cn, sched, f32, lv, sw), name
+    for name, (bm, bn, cm, cn, sched, f32, lv, sw, ed, sx) in rows.items():
+        assert seg._CONFIGS[name] == seg.ConfigSpec(bm, bn, cm, cn, sched, f32, lv, sw, sx), name
         assert (ed == "float") == bool(f32), name
+        # a global tree stash holds whole levels of one in-flight tile per CTA: cooperative, below the fold depth
+        assert sx == 0 or (sched == "cooperative" and sx <= lv), name
     tus = len(re.findall(r"#define ISOEXEC_MM_SM90_TU\d+\(X\)", (PKG / "csrc" / "mm_sm90_table.cuh").read_text()))
     from isoexec.ops.mm.mm_sm90._extension import SOURCES
 
-    assert sorted(SOURCES) == sorted(["mm_sm90_bind.cu", *(f"mm_sm90_tu{i}.cu" for i in range(tus))])
+    assert sorted(SOURCES) == sorted(["mm_sm90_bind.cu", *(f"mm_sm90_tu{i}.cu" for i in range(tus)), "mm_sm90_chunk0.cu"])
 
 
 def test_every_plan_at_a_split_shares_the_segmentation():

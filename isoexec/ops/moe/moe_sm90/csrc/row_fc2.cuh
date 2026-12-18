@@ -98,6 +98,8 @@ __global__ __launch_bounds__(256, 2) void row_fc2(
     int row = first + wg * 64 + warp * 16 + lane / 4 + (j % 4 / 2) * 8;
     int nc = col + (j / 4) * 8 + (lane % 4) * 2;
     if (row < end && nc < n) {
+      d[j] = after_fc2<T>(d[j], probs, row);
+      d[j + 1] = after_fc2<T>(d[j + 1], probs, row);
       auto *dst = static_cast<float *>(output) + int64_t(row) * n + nc;
       if (!(n & 1) && nc + 1 < n)
         *reinterpret_cast<float2 *>(dst) = make_float2(d[j], d[j + 1]);

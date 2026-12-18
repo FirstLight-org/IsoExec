@@ -1,4 +1,4 @@
-"""Head sharding at every parallel degree the RL deployments use (CONTRACT.md: independent(head), engine ==
+"""Head sharding at every parallel degree the RL deployments use (region contract: independent(head), engine ==
 trainer, resumable): a rank's value heads computed alone -- at that rank's head count, so with the execution
 plan the host chooses for it (prefill mode, decode split, tuned split table, sweep rows) -- are bit for bit the
 same heads of the full-model (TP = 1) computation, for the trainer's one call, the engine's chunked prefill
@@ -143,15 +143,26 @@ def _engine_env(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture
+def _conv_sm90_installed():
+    """``conv.short`` -> conv_sm90 for the test only. ``install()`` rebinds ``gdn_ops.gdn_native_conv`` and the
+    vendored conv entries process-wide; left installed, every later test of the process gets the SM90 conv."""
+    from isoexec.ops.gdn.conv_sm90 import integration as conv_integration
+
+    mine = not conv_integration._INSTALLED
+    conv_integration.install()
+    yield
+    if mine:
+        conv_integration.uninstall()
+
+
 @pytest.mark.parametrize("model,deg", [("35b", 8), ("35b", 4), ("27b", 2), ("27b", 4)])
-def test_engine_layer_at_its_tp_equals_the_trainer_layer(_engine_env, model, deg):
+def test_engine_layer_at_its_tp_equals_the_trainer_layer(_engine_env, _conv_sm90_installed, model, deg):
     """conv + core through ``CprSm90GDN`` at the engine's per-rank shape (two chunked-prefill calls, then decode)
     equals the trainer's conv + core on the full model's heads, rank by rank (first and last rank)."""
-    from isoexec.ops.gdn.conv_sm90 import integration as conv_integration
     from isoexec.ops.gdn.conv_sm90 import ops as conv_ops
     from isoexec.ops.gdn.gdn_cpr_sm90 import build_state_pool
 
-    conv_integration.install()
     hk, hv = MODELS[model]
     D = 128
     g = torch.Generator(device=DEV).manual_seed(17)

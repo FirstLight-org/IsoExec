@@ -65,7 +65,7 @@ def _unaligned(cp, local=96):
     return [0, *[c for c in cuts if 0 < c < total], total]
 
 
-def _run(cu, cp, x, w, dout, mode=None):
+def _run(cu, cp, x, w, dout, mode=None, sync_check=False):
     plans = [ContiguousPlan.build(cu, cp, r) for r in range(cp)]
     box, cus = {}, []
     for p in plans:
@@ -79,6 +79,16 @@ def _run(cu, cp, x, w, dout, mode=None):
         convs.append(make_cp_conv(_conv, transport_factory=lambda t=t: t, cp=cp, rank=r, site="g.conv"))
     leaves = [x[rows[r]].detach().clone().requires_grad_(True) for r in range(cp)]
     wp = w.detach().clone().requires_grad_(True)
+    if sync_check:  # the harness's own uploads above are done; from here on only the CP conv runs
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        return _run_ranks(cp, convs, leaves, wp, cus, rows, dout, plans, mode)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+
+def _run_ranks(cp, convs, leaves, wp, cus, rows, dout, plans, mode):
     if mode == "recompute":
         with torch.no_grad(), cp_region("record"):
             [convs[r](leaves[r], wp, cus[r]) for r in range(cp)]
@@ -123,3 +133,16 @@ def test_conv_input_gradient_bitwise_vs_cp1(cp, pack, C):
     y2, dx2, dw2, _ = _run(cu, cp, x, w, dout)
     y3, dx3, dw3, _ = _run(cu, cp, x, w, dout, mode="recompute")
     assert all(bitwise_equal(a, b) for a, b in ((y2, y), (dx2, dx), (dw2, dw), (y3, y), (dx3, dx), (dw3, dw)))
+
+
+def test_conv_hand_off_steady_state_has_no_host_sync():
+    """After a warm-up microbatch, a new microbatch (fresh plans: no per-plan device tensor of
+    the warm-up is reused) runs every rank's conv forward and exact backward -- including the window across each
+    cut -- under ``torch.cuda.set_sync_debug_mode("error")``, with the same bits as without it."""
+    cp = 2
+    cu = _aligned(PACKS["mixed"], cp)
+    x, w, dout = _inputs(cu[-1], CHANNELS[0], seed=3)
+    y0, dx0, dw0, exact = _run(cu, cp, x, w, dout)  # warm-up
+    assert exact
+    y, dx, dw, _ = _run(cu, cp, x, w, dout, sync_check=True)
+    assert bitwise_equal(y, y0) and bitwise_equal(dx, dx0) and bitwise_equal(dw, dw0)

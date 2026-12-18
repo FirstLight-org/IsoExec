@@ -42,10 +42,57 @@ def get_fla_chunk_backward():
 
     # Pin before the warmup's first launch so no unpinned candidate is ever benchmarked.
     pin_fla_backward_configs(_import_vendored, all_autotuners=lambda: tree_autotuners(f"{__package__}.vendored_fla_bwd"))
+    _install_exact_zero_reverse_scan()
     _warmup(chunk_gated_delta_rule)
     _fla_chunk = chunk_gated_delta_rule
     logger.info("[isoexec-gdn] loaded vendored FLA fused backward (v%s)", __version__)
     return _fla_chunk
+
+
+def exact_zero_reverse_scan(chunk_local_cumsum):
+    """``chunk_local_cumsum`` whose REVERSE scans return exactly zero on a row with no nonzero addend at or after it
+    in its chunk; forward scans and every other row's bits are FLA's.
+
+    FLA computes the reverse scan as ``sum(s) - cumsum(s) + s``: on such a row the exact answer is 0 and that
+    expression is the rounding residue of two summation orders (~1e-7 of the chunk's sum). The backward's one
+    reverse scan is the gate gradient's (``chunk_gated_delta_rule_bwd``: ``dg``), and the rows in question are the
+    ones causally after every row that carries a cotangent -- the trailing padding rows of a padded packed
+    sequence. A nonzero ``dg`` there is a cotangent on rows that have none; the layer below carries it into real
+    rows (``gdn_cpr_sm90/fla_backward.reverse_cumsum`` is the CPR core's form of the same fix, in one launch).
+
+    The live rows are counted with the same scan on the 0/1 mask of the addends: counts of at most ``chunk_size``
+    are exact in fp32 in any summation order.
+    """
+    import functools
+
+    import torch
+
+    @functools.wraps(chunk_local_cumsum)
+    def scan(g, *args, **kwargs):
+        out = chunk_local_cumsum(g, *args, **kwargs)
+        reverse = kwargs.get("reverse", args[1] if len(args) > 1 else False)
+        if not reverse:
+            return out
+        counted = {**kwargs, "scale": None, "output_dtype": torch.float32}
+        live = chunk_local_cumsum(g.ne(0).to(torch.float32), *args[:2], **counted)
+        return out.masked_fill_(live == 0, 0.0)
+
+    scan.isoexec_exact_zero_reverse = True
+    return scan
+
+
+def _install_exact_zero_reverse_scan() -> None:
+    """Rebind the vendored backward's ``chunk_local_cumsum`` to :func:`exact_zero_reverse_scan`, once.
+
+    The vendored files are not edited (PROVENANCE.json hashes them): ``chunk.py`` looks the name up in its own
+    module namespace at call time, so the rebinding there reaches ``chunk_gated_delta_rule_bwd`` -- the backward of
+    every trainer path that runs FLA's chunk VJP (``fla_chunk_vjp``: the native recurrent composition and the
+    ``gdn_ops`` autograd functions; ``gdn_native_stateful.stateful_vjp``: its contiguous-CP hand-off). The CPR
+    cores read the original through ``inspect.unwrap`` (``gdn_cpr_sm90/fla_backward._reverse_kernel``)."""
+    from .vendored_fla_bwd.ops.gated_delta_rule import chunk as vendored_chunk
+
+    if not getattr(vendored_chunk.chunk_local_cumsum, "isoexec_exact_zero_reverse", False):
+        vendored_chunk.chunk_local_cumsum = exact_zero_reverse_scan(vendored_chunk.chunk_local_cumsum)
 
 
 def _warmup(chunk) -> None:

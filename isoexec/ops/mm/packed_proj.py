@@ -433,8 +433,8 @@ def pack_site(mod, *, force: bool = False) -> torch.Tensor | None:
         return None
 
     # Members allocated as one exact bank (engine_proj_banks): the packed buffer already exists -- adopt it
-    # instead of copying into a new one and freeing the members (which, inside vLLM's sleep-mode pool, left
-    # every packed site's member bytes as holes no later allocation could reuse: 15.5 GiB at 27B TP2).
+    # instead of copying into a new one and freeing the members (which, inside vLLM's sleep-mode pool, leaves
+    # every packed site's member bytes as holes no later allocation can reuse: 15.5 GiB at 27B TP2).
     bank = _exact_bank(params) if old is None else None
     # A41: refuse if anything but us owns these bytes. On the re-pack path a parameter already
     # sitting inside OUR buffer is ours, not foreign.

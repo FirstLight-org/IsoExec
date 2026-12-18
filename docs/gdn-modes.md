@@ -14,7 +14,7 @@ the same flags, so they always run the same mode.
 | Trainer forward | chunk-parallel CUDA kernel | vLLM's fused recurrent Triton kernel, one token after another |
 | Trainer backward | FLA's chunked backward | FLA's chunked backward (through an eager rebuild of l2norm and gating) |
 | Engine state | IsoExec's private pool, sized by `max_num_seqs` and kept outside vLLM's KV cache; `ISOEXEC_GDN_CPR_MIN_PAGES` (default 1) shrinks vLLM's mamba pages to slot ids | vLLM's own mamba cache pages (fp32), allocated, evicted and slept by vLLM |
-| Around training | the pool is discarded with the engine's KV cache by CPR sleep (`ISOEXEC_GDN_CPR_SLEEP=1`) | nothing beyond vLLM's own sleep |
+| Around training | the pool is discarded with the engine's KV cache by CPR sleep (`ISOEXEC_GDN_CPR_SLEEP=1`) and comes back with it: released through the weight broadcast, mapped and zeroed at the `kv_cache` wake | nothing beyond vLLM's own sleep |
 | Chunked prefill | with `ISOEXEC_GDN_CHUNKED_PREFILL=1` | always available |
 | vLLM runner and CUDA graphs | Model Runner V2: `FULL_AND_PIECEWISE` (default), `FULL_DECODE_ONLY` or `NONE` | Model Runner V2: `FULL_AND_PIECEWISE` (default), `FULL_DECODE_ONLY` or `NONE` |
 
@@ -66,9 +66,23 @@ request recomputes. The admitted request then takes a fresh row with the checkpo
 as a chunked-prefill continuation. A checkpoint is removed from the index before its memory is released
 (16 steps later), so an admitted hit always finds it; a reset of vLLM's prefix cache (verl resets at every
 wake) starts a new epoch, and every sleep drops the store. The store is bounded by
-`ISOEXEC_GDN_CPR_APC_MB` (default 1024 MiB per GPU, outside `gpu_memory_utilization`); a checkpoint is
+`ISOEXEC_GDN_CPR_APC_MB` (default 1024 MiB per GPU); a checkpoint is
 `GDN layers x (local value heads x 67584 B + local conv channels x 3 x 2 B)`, 38 MiB for Qwen3.8-27B at TP4.
 Prompts given as embeddings, multimodal prompts and LoRA requests are never served from it.
+
+The store's memory, per GPU:
+
+| | bytes | counted in `gpu_memory_utilization` |
+|---|---|---|
+| Resident | the slab: `floor(ISOEXEC_GDN_CPR_APC_MB / checkpoint)` slots, allocated with the model before vLLM sizes the KV cache (27 slots = 1021 MiB for 27B TP4). One slot in eight is headroom for evicted checkpoints serving their 16-step grace, so 24 of the 27 hold live checkpoints. | yes: it is model memory, the KV cache gets what is left |
+| Capture | none: each row is copied from the pool into its slot | - |
+| Restore peak | none for requests resuming the same checkpoint (one prompt sampled n times), which are written from the slot; at most 64 MiB (`record_boundary.INSTALL_TRANSIENT_BYTES`) while distinct checkpoints are gathered, whatever the number of hits in the step | no: a serving-time allocation, it needs that much free beside the budget |
+| Released at sleep | the whole slab, with `ISOEXEC_GDN_CPR_SLEEP=1` and vLLM sleep mode: it carries the pools' discard tag, so it is unmapped with no host copy (the store is emptied first). Without the flag it is an ordinary model allocation and vLLM treats it as it does the weights. | - |
+| After the wake | the slab again, empty; the restore peak above applies from the first hit. The pools and the slab stay released through a wake that leaves `kv_cache` asleep (`wake_up(tags=["weights"])`, the weight broadcast) and are mapped at the wake that maps `kv_cache` (the CPR hooks' re-map), before the first step. vLLM 0.33's selective wake maps back every tag outside `cumem.DEFERRABLE_TAGS`, so the hooks list the pools' tag there; earlier allocators map only the tags a wake names. | yes |
+
+A family without slab capture (sm100) or a budget under one checkpoint keeps the store dynamic: checkpoints
+are then allocated as they are captured, outside `gpu_memory_utilization`, up to the same budget plus the
+checkpoints evicted within the last 16 steps.
 
 Sleep keeps vLLM's own behaviour for both levels (its offload tags, backend state and weights) with the
 pool hidden from it: the pool is never copied to the host, and the engine starts from an empty pool

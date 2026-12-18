@@ -316,6 +316,7 @@ def test_weight_stream_from_uneven_ep_5_to_engines_at_other_degrees(world, logic
 
     def stream(m, r):
         s = object.__new__(IsoExecWeightSource)
+        s._verify = False
         s._module, s._head_name, s._identity = m, None, None
         s._groups = SimpleNamespace(ep=m.layers[world.layer].placement.ep.group)
         s._tp_group = s._pp_group = One()
