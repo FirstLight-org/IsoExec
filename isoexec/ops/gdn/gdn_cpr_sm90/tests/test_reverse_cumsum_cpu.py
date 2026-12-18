@@ -34,7 +34,7 @@ def test_native_recipe_unwrap_does_not_mutate_autotuner(monkeypatch):
     assert backward._reverse_kernel(chunk_local_cumsum) is jit
     assert tuner.configs is old_configs and tuner.cache == old_cache
     identity = backward.reverse_cumsum_identity()
-    assert identity["recipe"] == "fla_scalar_reverse_bt64_w1_s3_v1"
+    assert identity["recipe"] == "fla_scalar_reverse_bt64_w1_s3_v2"
     assert identity["num_warps"] == 1 and identity["num_stages"] == 3
 
 
@@ -120,7 +120,8 @@ def test_launch_selects_input_device_and_restores_caller(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", selected)
     monkeypatch.setattr(torch, "empty_like", allocate)
     value = Metadata((1, 38, 8), torch.float32)
-    result = cast(Any, backward.reverse_cumsum)(SimpleNamespace(reverse_cumsum_kernel=Kernel()), value,
+    # one launch of the scan (reverse_cumsum runs two: the addends, then their 0/1 mask for the exact zeros)
+    result = cast(Any, backward._reverse_scan)(SimpleNamespace(reverse_cumsum_kernel=Kernel()), value,
                                     Metadata((2,), torch.int64), Metadata((1, 2), torch.int64))
     assert result is value and current[0] == torch.device("cuda:0")
     assert [name for name, _ in events] == ["enter", "allocate", "grid", "launch", "exit"]

@@ -236,7 +236,7 @@ def test_comp_post_equals_pool_state_rows_and_write(ratio, graph_style, per, own
     idest = torch.empty(G, dtype=torch.int64, device="cuda") if own_index else None
     pool = torch.full_like(pool_ref, 5)
     extension().comp_post(d["proj"], d["cu"], d["p0"], st, d["slot"], d["gs"], d["gk"], ratio, w, eps, lat, val, cid,
-                          gpos, d["cbt"], per, dest, d["ibt"] if own_index else None, idest, cos, sin, pool)
+                          gpos, d["cbt"], per, dest, d["ibt"] if own_index else None, idest, cos, sin, pool, False)
     assert torch.equal(lat.view(torch.int16), lat_ref.view(torch.int16))
     assert torch.equal(val, val_ref) and torch.equal(cid, cid_ref) and torch.equal(gpos, gpos_ref)
     assert torch.equal(dest, dest_ref)

@@ -43,6 +43,12 @@ BATTERIES: tuple[Battery, ...] = (
         "sleep(2) + wake_up, and the pool is bitwise identical once Parameters are rewritten (1 GPU).",
     ),
     Battery(
+        "isoexec/runtimes/vllm/tests/cpr_slab_sleep_gpu.py",
+        "the CPR boundary store's slab on vLLM's real CuMem pool with every layer's arena declined: the slab is the "
+        "tagged allocation and installs the sleep hooks, sleep(2) releases it without a host copy, and after a "
+        "staged wake (weights, then kv_cache) it is mapped again and captures and restores exactly (1 GPU).",
+    ),
+    Battery(
         "isoexec/ops/moe/moe_sm100/tests/moe_relations_gpu.py",
         "SM100 router selection, canonical combine order, expert segment-tree invariance, and float64 accuracy.",
     ),
@@ -116,6 +122,26 @@ BATTERIES: tuple[Battery, ...] = (
         timeout_s=3600,
     ),
     Battery(
+        "isoexec/ops/moe/moe_sm90/tests/operand_roles_gpu.py",
+        "SM90 MoE: engine decode FC1 (weight as the wgmma A operand) equals trainer FC1 (activations as A) bit for "
+        "bit on the production kernels with a wide exponent spread (one H100).",
+        mode="pytest",
+    ),
+    Battery(
+        "isoexec/ops/moe/moe_sm90/tests/window_routes_gpu.py",
+        "SM90 MoE: the windowed route plan, the SUB=2 compact-root FC2 and the in-place single-leaf node each equal "
+        "the path they replaced, bitwise (one H100).",
+        mode="pytest",
+    ),
+    Battery(
+        "isoexec/ops/moe/tests/router_modes_gpu.py",
+        "SM90 rollout == trainer on the released MoE layer under the production installs: router scores, expert "
+        "ids, probabilities, output and logprobs are the same bits under inference_mode (engine), no_grad, grad "
+        "and Megatron's checkpoint forward and re-forward, at M = 64, 1024, 1025, 4096 (one H100).",
+        mode="pytest",
+        timeout_s=1800,
+    ),
+    Battery(
         "isoexec/ops/moe/router_sm100/tests/router_relations_gpu.py",
         "SM100 fused routers: select-only and fused tables equal the torch program bit for bit, invariant "
         "to batch, ownership point and graph replay; the backward equals its reference op for op.",
@@ -184,6 +210,10 @@ NOT_RUN_HERE: dict[str, str] = {
         "builds vLLM engines (TP1 and TP2) per case from a GDN checkpoint named by ISOEXEC_TEST_GDN_MODEL_PATH, "
         "which no CPU-lane run provides"
     ),
+    "isoexec/models/deepseek_v4_1_flash/tests/prefix_cache_engine_gpu.py": (
+        "builds nine vLLM engines, each in its own child process (about half an hour on one B200), from a DeepSeek "
+        "V4.1 checkpoint named by ISOEXEC_TEST_V41_MODEL_PATH, which no CPU-lane run provides"
+    ),
     "isoexec/runtimes/vllm/tests/cpr_v2_engine_gpu.py": (
         "builds a vLLM engine per case from a GDN checkpoint named by ISOEXEC_TEST_GDN_MODEL_PATH, which "
         "no CPU-lane run provides"
@@ -207,6 +237,19 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/collectives/tests/pik_owner_allreduce_gpu.py": (
         "spawns --world NCCL ranks itself (or --sim on one GPU) and needs that many visible GPUs"
     ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank, 2 to 8) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_seq_gpu.py": (
+        "spawns --world NCCL ranks itself (4 by default, one GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_owner_admit_scope_gpu.py": (
+        "spawns 3 NCCL ranks itself (overlapping groups {0,1}, {1,2}, {0,2}; one GPU per rank) and needs 3 visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_owner_flat_lazy_gpu.py": (
+        "spawns 2 NCCL ranks itself (one GPU per rank; reads device memory from the driver, so the GPUs must be "
+        "otherwise idle) and needs 2 visible GPUs"
+    ),
     "isoexec/ops/collectives/tests/pik_gather_vocab_gpu.py": (
         "spawns --world NCCL ranks itself (the engine's symmetric-memory logits gather vs NCCL all-gather) "
         "and needs that many visible GPUs"
@@ -217,6 +260,22 @@ NOT_RUN_HERE: dict[str, str] = {
     ),
     "isoexec/ops/collectives/tests/pik_overlap_gpu.py": (
         "spawns --world NCCL ranks itself (optionally one visible GPU per rank, --ray-sim) or --sim on one GPU"
+    ),
+    "isoexec/ops/collectives/tests/pik_ce_overlap_gpu.py": (
+        "spawns --world NCCL ranks itself (one GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank, 2 to 8) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_reuse_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank) and needs that many visible GPUs"
+    ),
+    "isoexec/ops/collectives/tests/pik_rp_chunk_graph_gpu.py": (
+        "spawns --world NCCL ranks itself (one SM90 GPU per rank, 2 or 4) and needs that many visible GPUs; its "
+        "layout / config / mode / diverge legs pass only when no rank hangs (--timeout)"
+    ),
+    "isoexec/ops/collectives/tests/pik_plan_memo_gpu.py": (
+        "launched under torchrun (its docstring), one GPU per rank; a single-process pytest worker cannot launch it"
     ),
     "isoexec/ops/collectives/tests/symm_setup_groups_gpu.py": (
         "spawns --world NCCL ranks itself (2 or 4, one GPU each) and needs that many visible GPUs"
@@ -286,6 +345,10 @@ NOT_RUN_HERE: dict[str, str] = {
     "isoexec/ops/moe/router_sm100/tests/concurrent_graphs_gpu.py": (
         "takes a GLM-5.3 checkpoint directory as its argument (layer 3's router weight and bias), which no CPU-lane "
         "run provides"
+    ),
+    "isoexec/models/glm5_3_flash/tests/trainer_sp_check_gpu.py": (
+        "torchrun on 4 GPUs (its docstring), --arm tp then --arm sp over the BF16 slice named by ISOEXEC_GLM53_SLICE: "
+        "SP's log-probs and gradients equal TP's bit for bit"
     ),
 }
 

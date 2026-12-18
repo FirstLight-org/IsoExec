@@ -21,6 +21,10 @@ from isoexec.core.paths import pik_cache_dir
 
 _CACHE_DIR = pik_cache_dir()
 _CACHE_FILE = _CACHE_DIR / "autotune.json"
+#: In-tree ledger of measured Triton configs for the shapes ``sm90_schedules.json`` tabulates (written by
+#: ``tune_sm90_schedules``). Seeded under the per-node file, so a table pick that names a Triton schedule launches a
+#: known config in a fresh process with an empty cache: no autotuning inside serving or scoring. Speed only.
+SEED_PATH = __import__("pathlib").Path(__file__).resolve().parent / "sm90_autotune_seed.json"
 
 _REGISTRY: dict[str, triton.runtime.Autotuner] = {}
 _LOCK = threading.Lock()
@@ -54,6 +58,11 @@ class _BucketedCache(dict):
 
     ``items()`` yields the canonical keys, so the disk cache converges to a finite key set instead of growing
     one entry per batch size ever seen.
+
+    A winner the autotuner records here (a key this process tuned, not one ``register`` seeded) is written to disk
+    at once: the ``atexit`` save never runs in the processes that tune the most -- Ray actors and vLLM workers end
+    by signal -- so a ledger saved only at exit would never persist the fp32-leaf kernels, and every run would
+    re-tune them.
     """
 
     __slots__ = ()
@@ -65,7 +74,13 @@ class _BucketedCache(dict):
         return dict.__getitem__(self, _canon(key))
 
     def __setitem__(self, key, value):
+        new = not dict.__contains__(self, _canon(key))
         dict.__setitem__(self, _canon(key), value)
+        if new and not _SEEDING[0]:
+            save()
+
+
+_SEEDING = [False]  # set while register() fills a cache from disk / the seed: those are not new tunes
 
 
 def _cfg_to_dict(c: triton.Config) -> dict:
@@ -132,6 +147,15 @@ def _legal_only(raw: dict) -> tuple[dict, int]:
     return out, dropped
 
 
+def _read_seed() -> dict:
+    """The in-tree seed ledger, filtered by the same admission as the per-node file."""
+    try:
+        raw = json.loads(SEED_PATH.read_text())
+    except Exception:  # noqa: BLE001 -- no seed (or a corrupt one) only means the shapes tune as before
+        return {}
+    return _legal_only(raw)[0]
+
+
 def _read() -> dict:
     """The on-disk cache, with poisoned entries dropped ON READ.
 
@@ -167,27 +191,43 @@ def register(name: str, kernel):
         return kernel
     with _LOCK:
         _REGISTRY[name] = kernel
-        if not isinstance(kernel.cache, _BucketedCache):
-            fresh = _BucketedCache()
-            for k, v in kernel.cache.items():
-                fresh[k] = v
-            kernel.cache = fresh
-        for key_s, cfg in _read().get(name, {}).items():
-            # `_read` has already dropped everything `_cfg_legal` refuses; see there.
-            try:
-                key = tuple(json.loads(key_s))
-                if key not in kernel.cache:  # never clobber an in-process winner
-                    kernel.cache[key] = _dict_to_cfg(cfg)
-            except Exception:  # noqa: BLE001
-                continue
+        _SEEDING[0] = True
+        try:
+            if not isinstance(kernel.cache, _BucketedCache):
+                fresh = _BucketedCache()
+                for k, v in kernel.cache.items():
+                    fresh[k] = v
+                kernel.cache = fresh
+            # the node's own ledger first, then the in-tree seed for whatever it lacks
+            for source in (_read(), _read_seed()):
+                for key_s, cfg in source.get(name, {}).items():
+                    # `_legal_only` has already dropped everything `_cfg_legal` refuses; see there.
+                    try:
+                        key = tuple(json.loads(key_s))
+                        if key not in kernel.cache:  # never clobber an in-process winner
+                            kernel.cache[key] = _dict_to_cfg(cfg)
+                    except Exception:  # noqa: BLE001
+                        continue
+        finally:
+            _SEEDING[0] = False
     return kernel
 
 
 def save() -> None:
-    """Dump every autotuner's winners. Cheap; called at exit."""
+    """Dump every autotuner's winners. Cheap; called when a tune records a new winner, and at exit."""
     # `_read` already dropped what the current pruner refuses, and recorded that it had to: writing this
     # back is how a file poisoned by an older pruner is repaired rather than carried forward forever.
-    out = dict(_read())
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in _read().items()}
+    # Ranks of a job tune concurrently and each writes the whole file: merge what the others wrote since this
+    # process read it, so the last writer does not drop their winners.
+    try:
+        for name, entry in _legal_only(json.loads(_CACHE_FILE.read_text()))[0].items():
+            if isinstance(entry, dict):
+                mine = out.setdefault(name, {})
+                for key_s, cfg in entry.items():
+                    mine.setdefault(key_s, cfg)
+    except Exception:  # noqa: BLE001 -- no file yet, or a torn one: write ours
+        pass
     changed = _dropped_on_read > 0
     with _LOCK:
         for name, kern in _REGISTRY.items():

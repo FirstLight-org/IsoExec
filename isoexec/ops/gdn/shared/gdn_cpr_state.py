@@ -153,6 +153,9 @@ class CprBoundaryStore:
         self._free_slots: list[int] = []
         self._slot: dict[bytes, int] = {}
         self._retired_slot: dict[bytes, int] = {}
+        # Slots handed out by reserve() and not yet put/unreserved: each becomes a live checkpoint on put, so
+        # reserve() counts them against live_slots (a batch reserves before it puts anything).
+        self._pending: set[int] = set()
 
     def __contains__(self, key: bytes) -> bool:
         return key in self._d
@@ -189,18 +192,29 @@ class CprBoundaryStore:
         to :meth:`put` or :meth:`unreserve`."""
         if self._slab is None:
             raise RuntimeError("[isoexec-gdn] reserve() needs a slab (attach_slab)")
-        while len(self._d) >= self.live_slots and self.evict and self._d:
+        if not self._free_slots and (self.retire_steps > 0 or not self.evict or not self._d):
+            # No slot, and an eviction would not free one (a retiring checkpoint keeps its slot through its
+            # grace): refuse without evicting, or a live checkpoint is lost for nothing.
+            self.full_refusals += 1
+            return None
+        # Outstanding reservations become live checkpoints on put, so they count against live_slots too.
+        while len(self._d) + len(self._pending) >= self.live_slots and self.evict and self._d:
             k, v = self._d.popitem(last=False)
             self._retire(k, v)
             self.evictions += 1
-        if not self._free_slots:
+        if not self._free_slots or len(self._d) + len(self._pending) >= self.live_slots:
             self.full_refusals += 1
             return None
         slot = self._free_slots.pop()
+        self._pending.add(slot)
         return slot, self._slab[0][slot], self._slab[1][slot]
 
     def unreserve(self, slot: int) -> None:
-        self._free_slots.append(int(slot))
+        slot = int(slot)
+        if slot not in self._pending:
+            raise RuntimeError(f"[isoexec-gdn] unreserve({slot}): the slot is not reserved")
+        self._pending.discard(slot)
+        self._free_slots.append(slot)
 
     def _release_slot(self, table: dict, key: bytes) -> None:
         slot = table.pop(key, None)
@@ -263,6 +277,9 @@ class CprBoundaryStore:
                 self.unreserve(slot)
             return False
         if slot is not None:  # reserve() already made room
+            if int(slot) not in self._pending:
+                raise RuntimeError(f"[isoexec-gdn] put(slot={slot}): the slot is not reserved")
+            self._pending.discard(int(slot))
             old = self._retired.pop(key, None)
             if old is not None:
                 self._retired_bytes -= old[4]
@@ -334,6 +351,7 @@ class CprBoundaryStore:
         if self._slab is not None:
             self._slot.clear()
             self._retired_slot.clear()
+            self._pending.clear()
             self._free_slots = list(range(self.slots - 1, -1, -1))
         for hook in list(CPR_APC_ON_CLEAR):  # retract the published index BEFORE anyone can admit
             hook()
@@ -639,7 +657,7 @@ class CprGDN(RecurrentGDN):
             gdt=_gdt,
             conv_shape=self.conv_state.shape,
         )
-        from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_layer
+        from isoexec.ops.gdn.shared.gdn_cpr_sleep import alloc_cpr_arena, register_fallback_layer, register_layer
 
         _arena = alloc_cpr_arena(_specs, dev)
         # Replacements re-fire on_alloc so the owner registers the new arena views.
@@ -661,6 +679,8 @@ class CprGDN(RecurrentGDN):
         self._publish("pos", torch.zeros(rows, dtype=torch.int64, device=dev))
         if self._flat_arena is not None:
             register_layer(self, self._flat_arena, capacity)
+        else:
+            register_fallback_layer(self)
 
         # Lazy-resync (the CUDA-graph path): off, decode() host-syncs and is uncapturable; on, a
         # pre-forward driver resyncs. Bits are identical -- a resync may run any time before the next token.

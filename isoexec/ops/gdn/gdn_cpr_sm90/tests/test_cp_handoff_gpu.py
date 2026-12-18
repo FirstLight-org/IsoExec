@@ -90,11 +90,21 @@ class World:
         return slice(p.lo, p.lo + p.local)
 
 
-def cpk(cu, cp, d, *, mode=None):
-    from isoexec.ops.gdn.gdn_cpr_sm90.integration import gdn_core_stateful
-
+def cpk(cu, cp, d, *, mode=None, sync_check=False):
     world = World(cu, cp)
     params = {n: d[n].detach().clone().requires_grad_(True) for n in PARAMS}
+    if sync_check:  # the harness's own uploads (World) are done; from here on only the CP core runs
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+    try:
+        return _cpk_ranks(world, cp, d, params, mode)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+
+
+def _cpk_ranks(world, cp, d, params, mode):
+    from isoexec.ops.gdn.gdn_cpr_sm90.integration import gdn_core_stateful
+
     leaves, outs = [], []
     for r in range(cp):
         core = make_cp_gdn_core(gdn_core_stateful(), transport_factory=world.factory(r), cp=cp, rank=r, site="g.core")
@@ -134,6 +144,45 @@ def test_cpr_cp_equals_cp1_bitwise(shape, pack):
             assert err < 2e-2, f"cp={cp}: d{n} relative error {err}"
         o2, grads2 = cpk(cu, cp, d)
         assert bitwise_equal(o2, o) and all(bitwise_equal(grads2[n], grads[n]) for n in grads)
+
+
+#: real (unpadded) lengths: none a multiple of 64, so every sequence's last chunk ends in padding rows; the first
+#: is the 35B pmatrix stream (891 + 5 | 893 + 3: one sequence per CP=2 rank), the second crosses its cuts
+REAL_PACKS = {"pmatrix-2seq": [891, 893], "crossed": [477, 2000, 61, 1100, 9]}
+
+
+@pytest.mark.parametrize("pack", sorted(REAL_PACKS))
+@pytest.mark.parametrize("cp", [2, 4])
+def test_padded_cp_equals_unpadded_cp1_bitwise(pack, cp):
+    """What the trainer compares: the padded contiguous-CP stream (no cotangent on the padding rows: the loss masks
+    them) against CP=1 on the sequences as they are, unpadded. Every real row's output and input gradients are
+    CP=1's bits, and every padding row's input gradients are exactly zero (of either sign) -- the gate's too. FLA's
+    reverse scan leaves a ~1e-7 rounding residue in da there (``fla_backward.reverse_cumsum`` zeroes it), which the
+    layer below would read as a cotangent on rows that have none: the 35B CP=2 input gradients would then differ
+    from CP=1's."""
+    hk, hv = SHAPES["35b-tp4"]
+    lens = REAL_PACKS[pack]
+    cu = padded_cu(lens, cp)
+    real = torch.zeros(cu[-1], dtype=torch.bool, device=DEV)
+    for start, n in zip(cu, lens):
+        real[start:start + n] = True
+    assert int((~real).sum()) > 0
+    d = inputs(cu[-1], hk, hv, seed=17 + cp)
+    d["do"][~real] = 0
+    unpadded = {n: (t[real] if n in LEAVES + ("do",) else t) for n, t in d.items()}
+    cu_real = [0]
+    for n in lens:
+        cu_real.append(cu_real[-1] + n)
+    ref_o, ref_g = cp1(cu_real, unpadded)
+    o, grads = cpk(cu, cp, d)
+    assert bitwise_equal(o[real], ref_o), f"cp={cp}: real rows differ from the unpadded CP=1 forward"
+    for n in LEAVES:
+        tail = grads[n][~real]
+        # a zero of either sign: the gate backward multiplies the zero by a negative factor (-0.0), and x + -0.0 is x
+        assert bitwise_equal(grads[n][real], ref_g[n]) and not bool(tail.ne(0).any()), (
+            f"cp={cp}: d{n} differs from the unpadded CP=1 gradient: {int((grads[n][real] != ref_g[n]).sum())} real "
+            f"elements, {int(tail.ne(0).sum())}/{tail.numel()} nonzero padding elements (max "
+            f"{float(tail.float().abs().max()):.3g})")
 
 
 @pytest.mark.parametrize("shape", ["27b-tp4"])
@@ -181,3 +230,51 @@ def test_every_prefill_mode_hands_off_exactly(mode):
             ref_o, ref_g = cp1(cu, d)
             o, grads = cpk(cu, cp, d)
             assert bitwise_equal(o, ref_o) and all(bitwise_equal(grads[n], ref_g[n]) for n in LEAVES), cp
+
+
+def test_cp_hand_off_steady_state_has_no_host_sync():
+    """After a warm-up microbatch (kernel loads, per-device constants), a NEW microbatch --
+    fresh plans, so nothing from the warm-up's per-plan device tensors is reused -- runs every rank's forward and
+    backward under ``torch.cuda.set_sync_debug_mode("error")``: no blocking copy (the CPR state's S index,
+    the plan's boundary tensors, the hand-off slot maps) and no device read anywhere in the CP hand-off."""
+    hk, hv = SHAPES["27b-tp4"]
+    cp = 2
+    cu = padded_cu(PACKS["mixed"], cp)
+    d = inputs(cu[-1], hk, hv, seed=31)
+    cpk(cu, cp, d)  # warm-up
+    o, grads = cpk(cu, cp, d, sync_check=True)
+    ref_o, ref_g = cp1(cu, d)
+    assert bitwise_equal(o, ref_o) and all(bitwise_equal(grads[n], ref_g[n]) for n in LEAVES)
+
+
+@pytest.mark.parametrize("train", [("A_log",), ("A_log", "dt_bias"), ("q",), ()])
+def test_frozen_inputs_pair_the_backward_on_the_production_core(train):
+    """On the production CPR core: v frozen with A_log trainable (or only q, or nothing)
+    pairs every backward message, and the trainable leaves' gradients still match CP=1 (inputs bitwise)."""
+    from isoexec.ops.gdn.gdn_cpr_sm90.integration import gdn_core_stateful
+
+    hk, hv = SHAPES["35b-tp4"]
+    for cp in (2, 4):
+        cu = padded_cu(PACKS["mixed"], cp)
+        d = inputs(cu[-1], hk, hv, seed=41 + cp)
+        ref_o, ref_g = cp1(cu, d)
+        world = World(cu, cp)
+        params = {n: d[n].detach().clone().requires_grad_(n in train) for n in PARAMS}
+        leaves, outs = [], []
+        for r in range(cp):
+            core = make_cp_gdn_core(gdn_core_stateful(), transport_factory=world.factory(r), cp=cp, rank=r,
+                                    site="g.core")
+            lv = {n: d[n][world.rows(r)].detach().clone().requires_grad_(n in train) for n in LEAVES}
+            leaves.append(lv)
+            outs.append(core(*(lv[n] for n in LEAVES), params["A_log"], params["dt_bias"], world.cus[r]))
+        for r in reversed(range(cp)):
+            if outs[r].requires_grad:
+                outs[r].backward(d["do"][world.rows(r)])
+        assert not {k: len(q) for k, q in world.box.items() if q}, "unconsumed hand-off messages"
+        assert bitwise_equal(torch.cat([o.detach() for o in outs]), ref_o)
+        for n in train:
+            if n in LEAVES:
+                assert bitwise_equal(torch.cat([lv[n].grad for lv in leaves]), ref_g[n]), (cp, n)
+            else:
+                err = (params[n].grad - ref_g[n]).abs().max().item() / max(ref_g[n].abs().max().item(), 1e-6)
+                assert err < 2e-2, (cp, n, err)

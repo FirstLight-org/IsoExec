@@ -52,7 +52,7 @@ static int get_num_experts_per_lane(const int& num_experts) {
  *     mask                           [T] bool | None     (false -> id -1, weight 0 in every slot)
  *     out_idx                        [T,K+S] int32       routed slots in ascending expert id, then E..E+S-1
  *     out_w                          [T,K+S] FP32        unbiased normalized weights x routed_scale, shared 1.0
- *     select_mode                    0 = sigmoid (grouped), 1 = sqrt-softplus
+ *     select_mode                    0 = sigmoid (grouped), 1 = sqrt-softplus, 17 = sqrt-softplus with V4.1's native weights
  *     num_topk                       K in {1, 2, 4, 6, 8, 16}
  *     num_shared_experts             S (mode 1 only)
  *     num_groups, num_topk_groups    the group-limited selection (mode 0), 1 / 1 otherwise
@@ -92,7 +92,8 @@ static void bf16_mega_gate_isoexec(const torch::Tensor& x,
     check_dense(weight, {num_routed_experts, hidden}, torch::kBFloat16);
 
     // The router's geometry (`router_sm100` `check_geometry`)
-    DG_HOST_ASSERT(select_mode == 0 or select_mode == 1);
+    // (select_mode + 16: the V4.1 native weight rule, select.cuh `renorm` 1; sqrt-softplus only)
+    DG_HOST_ASSERT(select_mode == 0 or select_mode == 1 or select_mode == 17);
     DG_HOST_ASSERT(num_topk == 1 or num_topk == 2 or num_topk == 4 or num_topk == 6 or num_topk == 8 or num_topk == 16);
     DG_HOST_ASSERT(num_topk <= num_routed_experts);
     DG_HOST_ASSERT(num_shared_experts >= 0 and num_topk + num_shared_experts <= kNumMaxSlots);
@@ -100,7 +101,7 @@ static void bf16_mega_gate_isoexec(const torch::Tensor& x,
     DG_HOST_ASSERT(std::isfinite(routed_scaling_factor));
     const auto num_experts_per_lane = get_num_experts_per_lane(num_routed_experts);
     DG_HOST_ASSERT(num_experts_per_lane > 0);
-    if (select_mode == 0) {
+    if ((select_mode & 15) == 0) {
         DG_HOST_ASSERT(bias.has_value() and num_shared_experts == 0 and not mask.has_value());
         DG_HOST_ASSERT(num_routed_experts % num_groups == 0);
         if (num_topk_groups < num_groups) {

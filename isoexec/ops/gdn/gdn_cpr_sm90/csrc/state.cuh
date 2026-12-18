@@ -141,11 +141,14 @@ __device__ __forceinline__ void s_store8(const StateRef &st, int slot, int h, in
   uint32_t bw[4], lw[4];
   unsigned t = 0;
   #pragma unroll
-  for (int r = 0; r < 4; ++r) {
-    const SCode c0 = s_encode(x[2 * r]), c1 = s_encode(x[2 * r + 1]);
-    bw[r] = pack(c0.b, c1.b);
-    lw[r] = pack(c0.l, c1.l);
-    t |= (c0.t << (2 * r)) | (c1.t << (2 * r + 1));
+  for (int r = 0; r < 4; ++r) {   // s_encode of the pair, both roundings in one packed RN conversion (same bits)
+    const __nv_bfloat162 bp = __floats2bfloat162_rn(x[2 * r], x[2 * r + 1]);
+    bw[r] = *reinterpret_cast<const uint32_t *>(&bp);
+    const uint32_t u0 = __float_as_uint(x[2 * r]), u1 = __float_as_uint(x[2 * r + 1]);
+    lw[r] = (u0 & 0xffffu) | (u1 << 16);
+    const unsigned t0 = (u0 & 0xffffu) == 0x8000u && (u0 >> 16) != (bw[r] & 0xffffu);
+    const unsigned t1 = (u1 & 0xffffu) == 0x8000u && (u1 >> 16) != (bw[r] >> 16);
+    t |= (t0 << (2 * r)) | (t1 << (2 * r + 1));
   }
   *reinterpret_cast<uint4 *>(st.sh(slot, h) + base) = make_uint4(bw[0], bw[1], bw[2], bw[3]);
   *reinterpret_cast<uint4 *>(st.lo(slot, h) + base) = make_uint4(lw[0], lw[1], lw[2], lw[3]);

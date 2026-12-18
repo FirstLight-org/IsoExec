@@ -1,4 +1,4 @@
-"""The Alloy region contract of the GDN core on SM90 (kernels/section51_h100/CONTRACT.md), at the RL per-rank
+"""The Alloy region contract of the GDN core on SM90, at the RL per-rank
 head shapes, across the execution choices the host makes (decode split, the small-grid programmatic launch,
 prefill mode):
 

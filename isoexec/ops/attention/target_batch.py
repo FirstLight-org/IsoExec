@@ -35,6 +35,11 @@ FLAG = "ISOEXEC_TARGET_BATCH"
 #: target batch is divided into (``gqa_sm100.ops.DEVICE_SMS`` and ``mla_sm100.fwd.DEVICE_SMS`` are this value).
 DEVICE_SMS = 148
 
+#: SMs of the device generation the SM90 attention operators compile for (H100 SXM5): 132, NVIDIA's H100 datasheet
+#: and ``torch.cuda.get_device_properties(i).multi_processor_count`` on an H100. The workers a declared
+#: target batch is divided into for ``gqa_sm90`` (``gqa_sm90/schedule.py``).
+DEVICE_SMS_SM90 = 132
+
 
 def parse(text: str | None) -> int | None:
     """``None`` for an absent declaration (unset or empty), else the positive batch it states in ASCII decimal
@@ -62,6 +67,12 @@ def _row_parallel_record() -> dict[str, Any]:
     return recipe_record(_num_leaves())
 
 
+def _gqa_sm90_record() -> dict[str, Any]:
+    from isoexec.ops.attention.gqa_sm90 import schedule
+
+    return schedule.record()
+
+
 def schedule_record() -> dict[str, Any]:
     """The attention schedules this process bound, as plain data: the policy version, the target batch and, per
     SM100 operator, its declarations and the segment span every call hands the kernel."""
@@ -70,6 +81,8 @@ def schedule_record() -> dict[str, Any]:
     from isoexec.ops.attention.gqa_sm100 import spec as gqa_spec
     from isoexec.ops.attention.mla_sm100 import fwd as mla
     from isoexec.ops.attention.mla_sm100 import spec as mla_spec
+    from isoexec.ops.attention.mla_sm90 import fwd as mla90
+    from isoexec.ops.attention.mla_sm90 import spec as mla90_spec
     from isoexec.ops.mm.mm_sm100 import segments as mm_segments
 
     return {
@@ -85,11 +98,22 @@ def schedule_record() -> dict[str, Any]:
             "model_kv_heads": gqa_spec.MODEL_KV_HEADS,
             "seg_tokens": {str(d): gqa.segment_span(d) for d in gqa_spec.HEAD_DIMS},
         },
+        # SM90 GQA (FA3): the same declaration, H100's specifications (gqa_sm90/schedule.py)
+        "gqa_sm90": _gqa_sm90_record(),
         "mla_sm100": {
             "target_batch": mla_spec.TARGET_BATCH,
             "longest_context": mla_spec.LONGEST_CONTEXT,
             "model_heads": mla_spec.MODEL_HEADS,
             "seg_tokens": mla.segment_span(),
+        },
+        # SM90 absorbed MLA: the span and the lanes every segment is cut into (mla_sm90/spec.py, fwd.bind_schedule)
+        "mla_sm90": {
+            "target_batch": mla90_spec.TARGET_BATCH,
+            "longest_context": mla90_spec.LONGEST_CONTEXT,
+            "model_heads": mla90_spec.MODEL_HEADS,
+            "seg_tokens": mla90.segment_span(),
+            "lanes": mla90.bound_lanes(),
+            "lane_block": mla90_spec.LANE_BLOCK,
         },
     }
 
@@ -121,4 +145,4 @@ def require_same_schedule(mine: Mapping[str, Any], theirs: Mapping[str, Any] | N
         )
 
 
-__all__ = ["DEVICE_SMS", "FLAG", "declared", "parse", "require_same_schedule", "schedule_record"]
+__all__ = ["DEVICE_SMS", "DEVICE_SMS_SM90", "FLAG", "declared", "parse", "require_same_schedule", "schedule_record"]

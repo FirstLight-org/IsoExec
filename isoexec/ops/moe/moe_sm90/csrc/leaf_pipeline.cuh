@@ -131,10 +131,11 @@ __global__ __launch_bounds__(128) void leaf_pipeline(
     int row = first + warp * 16 + lane / 4 + (j % 4 / 2) * 8;
     int nc = col + (j / 4) * 8 + (lane % 4) * 2 + j % 2;
     if (row < end && nc < n) {
+      float v = after_fc2<T>(d[j], probs, row);
       if (narrow)
-        static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(d[j]);
+        static_cast<T *>(output)[int64_t(row) * n + nc] = cast<T>(v);
       else
-        static_cast<float *>(output)[int64_t(row) * n + nc] = d[j];
+        static_cast<float *>(output)[int64_t(row) * n + nc] = v;
     }
   }
 }

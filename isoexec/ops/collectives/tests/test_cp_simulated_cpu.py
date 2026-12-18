@@ -312,3 +312,135 @@ def test_padding_puts_every_cut_on_the_alignment(tp, cp, align):
             cu.append(cu[-1] + n)
         for rank in range(cp):
             require_aligned_cuts(ContiguousPlan.build(cu, cp, rank), align, site="test")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The backward messages pair for every requires_grad pattern, and a misaligned cut anywhere in the microbatch
+# is refused by every rank (before any message), not only by the cut's two ranks.
+# ---------------------------------------------------------------------------------------------------------------
+_CORE_INPUTS = ("q", "k", "v", "a", "b", "A_log", "dt_bias")
+_FREEZE = {
+    "A_log only (v frozen)": ("A_log",),
+    "A_log and dt_bias": ("A_log", "dt_bias"),
+    "dt_bias only": ("dt_bias",),
+    "q only": ("q",),
+    "v only": ("v",),
+    "a and b": ("a", "b"),
+    "everything": _CORE_INPUTS,
+    "nothing": (),
+}
+
+
+def _frozen_chunked_gdn(world: World, inputs, train):
+    *tensors, dout = inputs
+    cores = [make_cp_gdn_core(chunked_ref_stateful, transport_factory=world.transport(r), cp=world.cp, rank=r,
+                              site="layer.gdn.core") for r in range(world.cp)]
+    params = {n: t.detach().clone().requires_grad_(n in train) for n, t in zip(_CORE_INPUTS[5:], tensors[5:])}
+    leaves = [{n: t[world.rows(r)].detach().clone().requires_grad_(n in train)
+               for n, t in zip(_CORE_INPUTS[:5], tensors[:5])} for r in range(world.cp)]
+    outs = [cores[r](*(leaves[r][n] for n in _CORE_INPUTS[:5]), params["A_log"], params["dt_bias"], world.cus[r])
+            for r in range(world.cp)]
+    assert all(o.requires_grad == bool(train) for o in outs)
+    for r in reversed(range(world.cp)):
+        if outs[r].requires_grad:
+            torch.autograd.backward(outs[r], dout[world.rows(r)])
+    unpaired = {pair: len(q) for pair, q in world.box.items() if q}
+    assert not unpaired, f"messages left unconsumed: {unpaired}"
+    grads = {n: (torch.cat([lv[n].grad for lv in leaves]) if n in leaves[0] else params[n].grad) for n in train}
+    return torch.cat([o.detach() for o in outs]), grads
+
+
+@pytest.mark.parametrize("freeze", sorted(_FREEZE))
+@pytest.mark.parametrize("cp", [2, 4])
+def test_backward_messages_pair_for_every_requires_grad_pattern(cp, freeze):
+    """Each link's sender waits for a cotangent exactly when its core output requires grad, i.e. when ANY core
+    input does. The receiver must register its backward send under the same condition: anchoring it on ``v`` would
+    leave ``v`` frozen + ``A_log`` trainable with a send missing (MailboxTransport: 'no message'; NCCL: a hang)."""
+    train = _FREEZE[freeze]
+    seed = 300 + cp
+    while not any(ContiguousPlan.build(_chunked_cu(cp, seed), cp, r).send_next for r in range(cp)):
+        seed += 1  # a microbatch where a sequence crosses a cut (a state link exists)
+    cu = _chunked_cu(cp, seed)
+    inputs = _qkv_inputs(cu[-1], seed=cp)
+    ref_out, ref_grads = _frozen_chunked_gdn(World(cu, 1), inputs, train)
+    out, grads = _frozen_chunked_gdn(World(cu, cp), inputs, train)
+    assert torch.equal(out, ref_out)
+    _close([grads[n] for n in train], [ref_grads[n] for n in train])
+
+
+def test_every_rank_refuses_a_misaligned_cut_anywhere():
+    """[0, 20, 128, 256] at CP 4 / chunk 64: the cut between ranks 0 and 1 is at offset 64 - 20 = 44 of sequence 1.
+    Ranks 2 and 3 hold only aligned links of their own but must refuse too (from the global boundaries, with no
+    message), or they enter the hand-off and wait on ranks that refused."""
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+    from isoexec.ops.gdn.cp import misaligned_cuts, require_aligned_cuts
+
+    cu = [0, 20, 128, 256]
+    verdicts = []
+    for rank in range(4):
+        plan = ContiguousPlan.build(cu, 4, rank)
+        verdicts.append(tuple(misaligned_cuts(plan, 64)))
+        with pytest.raises(CpPlanError, match="ranks 0 and 1 is at in-sequence offset 44"):
+            require_aligned_cuts(plan, 64, site="test")
+    assert len(set(verdicts)) == 1 and len(verdicts[0]) == 1  # one identical verdict on every rank
+
+
+def test_a_misaligned_cut_refuses_before_any_message():
+    """The production wrapper refuses on every rank before its first send/receive (the mailbox stays empty)."""
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+
+    # cp=3, 8 rows per rank: the cut at row 8 is at offset 6 of sequence 1 (misaligned for CHUNK 4), the cut at
+    # row 16 at offset 4 of sequence 2 (aligned): rank 2's own link is aligned
+    cu = [0, 2, 12, 24]
+    inputs = _qkv_inputs(cu[-1], seed=0)
+    world = World(cu, 3)
+    for r in reversed(range(3)):
+        core = make_cp_gdn_core(chunked_ref_stateful, transport_factory=world.transport(r), cp=3, rank=r,
+                                site="layer.gdn.core")
+        with pytest.raises(CpPlanError, match="ranks 0 and 1 is at in-sequence offset 6"):
+            core(*(t[world.rows(r)] for t in inputs[:5]), inputs[5], inputs[6], world.cus[r])
+    assert not any(world.box.values())
+
+
+def test_the_alignment_verdict_is_computed_once_per_plan(monkeypatch):
+    """Every GDN layer of a microbatch asks for the verdict (``cp_core``). Checking every cut of the microbatch walks
+    the global boundaries, O(cp * sequences) host work, so the plan keeps the verdict: later layers read it."""
+    from isoexec.ops.collectives import cp_contiguous
+    from isoexec.ops.collectives.cp_contiguous import CpPlanError
+    from isoexec.ops.gdn.cp import misaligned_cuts, require_aligned_cuts
+
+    good, bad = ContiguousPlan.build([0, 64, 256], 4, 2), ContiguousPlan.build([0, 20, 128, 256], 4, 2)
+    walks = []
+    real = cp_contiguous.state_link
+    monkeypatch.setattr(cp_contiguous, "state_link", lambda *a: walks.append(a[2]) or real(*a))
+    for _ in range(3):  # three layers
+        require_aligned_cuts(good, 64, site="test")
+        with pytest.raises(CpPlanError, match="offset 44"):
+            require_aligned_cuts(bad, 64, site="test")
+    assert walks == [1, 2, 3, 1, 2, 3]  # each plan walked its three cuts once
+    assert misaligned_cuts(bad, 4) == [] and len(misaligned_cuts(bad, 64)) == 1  # one verdict per alignment
+    first = misaligned_cuts(bad, 64)
+    first.clear()  # a caller's copy: the kept verdict is not aliased
+    assert len(misaligned_cuts(bad, 64)) == 1
+
+
+def test_halo_rows_are_computed_once_per_plan_and_width(monkeypatch):
+    """``plan.halo(width)`` is asked by every conv call of the microbatch; it walks the boundaries once per width."""
+    from isoexec.ops.collectives import cp_contiguous
+
+    cu = [0, 12, 40, 48, 64, 96]
+    plans = [ContiguousPlan.build(cu, 4, r) for r in range(4)]
+    expected = {w: [p.halo(w) for p in plans] for w in (2, 4, 30)}
+    fresh = [ContiguousPlan.build(cu, 4, r) for r in range(4)]
+    walks = []
+    real = cp_contiguous.state_link
+    monkeypatch.setattr(cp_contiguous, "state_link", lambda *a: walks.append(a[2]) or real(*a))
+    for _ in range(3):  # three layers
+        for w in (2, 4, 30):
+            assert [p.halo(w) for p in fresh] == expected[w]
+    assert len(walks) == 2 * 4 * 3  # two links per rank, four ranks, three widths: once each
+    # cuts at rows 24 (offset 12 of sequence 1), 48 (a sequence start) and 72 (offset 8 of sequence 4)
+    assert expected[4] == [(0, 3), (3, 0), (0, 3), (3, 0)]  # capped by the width
+    assert expected[30] == [(0, 12), (12, 0), (0, 8), (8, 0)]  # capped by the rows since the sequence start
+    with pytest.raises(cp_contiguous.CpPlanError):
+        fresh[0].halo(0)

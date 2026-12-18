@@ -3,8 +3,65 @@
 IsoExec's Megatron trainer runs `context_parallel_size` > 1 on the native model, alone or together
 with tensor, pipeline and expert parallelism. The forward is bitwise invariant to the cut: every row a
 CP rank computes equals the CP=1 row, so rollout and trainer logprobs agree at any CP degree the trainer
-admits. Input gradients of every row are CP=1's as well. Weight gradients are sums over tokens, and a
-different token split sums them in a different order, so they are not bitwise across layouts.
+admits. Input gradients are deterministic and run-to-run bitwise at every CP degree. Against CP=1 they are
+bitwise at most for a sequence that no cut crosses, and only under the two conditions below. Weight
+gradients are sums over tokens, and a different token split sums them in a different order, so they are
+not bitwise across layouts.
+
+**A sequence that a cut crosses** is not bitwise against CP=1. In the contiguous layout it sends its prefix
+keys/values to the next rank, and their dk/dv cotangents come back as partials that the owner adds in fp32,
+in ascending contributor rank, rounding once (`ops/collectives/cp_attention.py`). CP=1 accumulates the same
+key's dk/dv over all query blocks inside one attention-backward kernel. On SM90 at head dim 256 the rank
+that receives a key prefix also runs another kernel: the IsoExec backward takes sequences with equal query
+and key lengths, so that rank's sequence takes the flash-attn backward (an explicit fallback, counted per
+reason in the trainer's attention-backward census). Every row of the sequence differs: the rows after the
+cut come out of that kernel, the rows before it receive its dk/dv, and the lower layers carry both on.
+
+**A sequence that no cut crosses** has CP=1's input gradients only if
+
+1. its attention backward is the CP=1 kernel. On SM90 at head dim 256 that needs the kernel choice to be
+   made per sequence from the boundary values (`gqa_sm90`). Before that fix the choice
+   compared the two boundary tensors by identity, CP hands the kernel two equal-valued tensors, and every
+   rank took the flash-attn backward for every sequence;
+2. no backward writes a cotangent onto the padding rows. CP pads every sequence (to the layout's row
+   multiple and, with the CPR GDN core, so that every cut lands on a 64-token chunk boundary) and hands
+   every kernel the padded boundaries, so padding rows are tokens of the sequence that follow its last
+   real row. CP=1 packs the same sequences unpadded. Causality keeps the padding rows out of the
+   forward of every real row and makes their cotangent zero, and a real row keeps CP=1's bits as long as
+   that zero stays exact: the last real rows are read by padding-row outputs (conv taps, the last GDN
+   chunk, attention), so a nonzero padding cotangent is a legitimate input to their gradient. The GDN
+   chunk backward keeps the zero exact only with the gate-gradient fix of #33/#35
+   (`gdn_cpr_sm90/fla_backward.reverse_cumsum`). The gate gradient is a chunk-local reverse cumulative sum
+   that the vendored scan evaluates as `sum - cumsum + s`; on a row with no cotangent at or after it in its
+   chunk, where the exact value is zero, that left a ~1e-7-relative residue (an unpadded partial chunk has
+   no such rows, so CP=1 never saw it). The residue flipped bf16 roundings in the last rows of the
+   sequence, and the first attention backward below spread a surviving flip over all of its rows.
+   `reverse_cumsum` now returns exactly zero on those rows and the scan's bits on every other row.
+
+Measured on the 35B 8-layer slice, SM90, CP=2 against CP=1, two sequences with the cut on their boundary:
+without 1., 88% of the input-gradient elements of both sequences differ; with 1. and without 2., the
+sequence on rank 0 still differs in 83% of its elements (relative L2 1.2e-2) and the one on rank 1 in 18
+of its 893 rows, all in its last chunk; with both, the input gradients of both sequences are CP=1's bit
+for bit, as is every block's output cotangent on the real rows, and the padding rows' cotangents are
+exactly zero. With the cut inside the second sequence instead, the first sequence stays bitwise and the
+crossed one differs on all of its rows. At CP=4 with one sequence cut three times, all of its rows differ
+(largest relative difference 1.6e-2): rank 0 runs IsoExec's attention backward, and ranks 1-3, whose keys
+include a prefix from the ranks before them, log the FA2 deterministic backward.
+
+Tensor parallelism differs on input gradients too. The forward is TP-invariant (row-parallel reductions run
+the fixed pik leaf tree), but a column-parallel projection's input gradient (attention QKV, the GDN in_proj,
+the MLP and shared-expert gate/up, MLA's up-projections) is computed per rank over that rank's output slice
+(`mm_trainer`'s backward, one bf16 rounding) and the bf16 partials are then summed over TP by `tp_copy`'s
+fixed tree. TP=1 computes the same contraction in one fp32-accumulated GEMM, so at TP>1 input gradients
+are deterministic and run-to-run bitwise, but not bitwise against TP=1. The routed experts are an
+exception only where the expert provider exposes FC1's input-gradient leaf tree (`fc1_dgrad_leaves`, SM90)
+and the binding finishes that tree over the expert-tensor group in fp32 before its one rounding
+(`dgrad_group`, `ops/moe/autograd.py`): at EP>1 with ETP>1, and at EP=1 where ETP is the TP group. There
+the routed FC1 input gradient is bitwise at every ETP degree. A provider without the leaf tree (the plain
+grouped GEMM, SM100) rounds each rank's partial to bf16 and `tp_copy` sums those partials, so it follows the
+column-parallel rule above. The binding records which path it took (`dgrad` in the expert binding's inputs).
+So the per-row input gradient is bitwise across PP, EP, ETP and DP at TP=1, and across CP only for a
+sequence that no cut crosses, under the two conditions above.
 
 The rollout engine does not run context parallelism for IsoExec models: vLLM PCP/DCP is refused before
 any worker starts (`runtimes/vllm/validation.py`, `register_native`, verl's rollout validator). Trainer
@@ -49,9 +106,16 @@ anchored at its first token, so a rank continues the CP=1 computation exactly on
 boundary. The model reports this as `MegatronModel.cp_cut_align` (`runtimes/context_parallel.cp_cut_alignment`:
 64 with CPR, 1 with the recurrent core), and verl's packer pads with it
 (`integrations/verl/thd.padded_lengths`): every sequence to a multiple of `lcm(tp*cp, 64)` and the last one
-further, so `T` is a multiple of `cp*64`. Padding rows trail their sequence, so no real row changes. A plan with
+further, so `T` is a multiple of `cp*64`. Padding rows trail their sequence, so no real row changes: forward by causality, and backward because a row
+with no cotangent at or after it in its sequence gets exactly zero GDN input gradients, the gate's included
+(FLA's reverse scan leaves a rounding residue there; `gdn_cpr_sm90/fla_backward.reverse_cumsum` zeroes it in the CPR
+cores' backward and `shared/gdn_fla_backward.exact_zero_reverse_scan` in the recurrent core's), so the
+padding hands the layer below no cotangent that its convolution taps or last chunk could carry into real rows. The
+same holds without CP for the rows that pad a sequence to a multiple of `tp`. A plan with
 an unaligned cut is refused before any kernel runs (`ops/gdn/cp.require_aligned_cuts`), and the CPR kernel traps
-on a mid-chunk record in trainer mode.
+on a mid-chunk record in trainer mode. The check reads the global boundaries, so every rank of the CP group
+refuses the same microbatch at the same point (`MegatronModel.forward`, before any message), including ranks
+whose own two cuts are aligned.
 
 The hand-off (`gdn_cpr_sm90/integration.gdn_core_stateful`) carries two fp32 `[HV, V, K]` states over each link,
 in rank order:
@@ -66,6 +130,12 @@ In the backward, the FLA state's cotangent (`dh0`, FLA's `chunk_gated_delta_rule
 way and is the next-lower rank's `dht`. Rows and input gradients (dq, dk, dv, da, db) are CP=1's bit for bit.
 dA_log and ddt_bias are weight gradients and follow the rule above. With CPR, CP=k is admitted at any degree
 (the battery covers 2, 4 and 8).
+
+A link carries a cotangent back exactly when any input of the core requires grad (activations or `A_log` /
+`dt_bias`): the sender waits for one when its output requires grad, and the receiver registers its send under the
+same condition, so partial freezes (activations frozen, `A_log` trainable) and a full freeze pair every message.
+Both ends decide locally, with no message: this relies on `requires_grad` of the core's inputs being the same on
+every CP rank, which holds for one replicated module whose inputs the host creates the same way on each rank.
 
 ## Context and expert parallelism together
 

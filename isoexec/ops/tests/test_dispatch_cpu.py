@@ -93,7 +93,7 @@ def test_a_row_without_the_declarations_to_back_it_still_refuses(monkeypatch):
     monkeypatch.setitem(_dispatch.FAMILIES["norms"].archs, "sm100", "norms.norms_sm90")
     with pytest.raises(_dispatch.ArchSelectionError) as e:
         _dispatch.selected("norms")
-    assert "supported_archs" in str(e.value) and "sm90_rms_v1" in str(e.value)
+    assert "supported_archs" in str(e.value) and "sm90_rms_v2" in str(e.value)
 
 
 def test_the_row_is_the_only_switch(monkeypatch):

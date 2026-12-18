@@ -13,6 +13,10 @@ padded with ``integrations/verl/thd.padded_lengths(cut_align=64)``, and compares
   gradients are sums over tokens; a different token split sums them in a different order, and FLA's gate
   backward rounds each partial ddt_bias to bf16);
 * ``deterministic``: a second run gives the same bits; ``replay``: a record/replay recompute gives the plain bits;
+* ``frozen`` (35B TP4 shape): with only ``A_log``, only ``q``, only ``a, b, dt_bias`` or nothing trainable, every
+  backward hand-off still pairs (a missing cotangent would leave a rank waiting: run under ``timeout``), frozen
+  inputs get no gradient and the trainable ones' gradients are the all-trainable run's bits (parameters: within
+  rounding of CP=1);
 * ``layout``: ``select_cp_layout`` binds ``"contiguous"`` for an attention + GDN model at cp=N with the CPR
   kernel selected, and ``cp_cut_alignment`` is 64.
 
@@ -88,9 +92,9 @@ def main() -> int:
             core = make_cp_gdn_core(gdn_core_stateful(), transport_factory=lambda: transport, cp=world, rank=rank,
                                     site=f"{tag}.core")
 
-            def run(mode=None):
-                leaves = {n: d[n][rows].detach().clone().requires_grad_(True) for n in LEAVES}
-                params = {n: d[n].detach().clone().requires_grad_(True) for n in PARAMS}
+            def run(mode=None, train=LEAVES + PARAMS):
+                leaves = {n: d[n][rows].detach().clone().requires_grad_(n in train) for n in LEAVES}
+                params = {n: d[n].detach().clone().requires_grad_(n in train) for n in PARAMS}
                 call = lambda: core(*(leaves[n] for n in LEAVES), params["A_log"], params["dt_bias"], local_cu)  # noqa: E731
                 if mode == "recompute":
                     with torch.no_grad(), cp_region("record"):
@@ -99,8 +103,17 @@ def main() -> int:
                         o = call()
                 else:
                     o = call()
-                o.backward(d["do"][rows])
+                if o.requires_grad:
+                    o.backward(d["do"][rows])
                 return o.detach(), {**{n: t.grad for n, t in leaves.items()}, **{n: t.grad for n, t in params.items()}}
+
+            def rank_sum_error(name, grad):   # rank-ordered sum of the per-rank partials (ordered_sum's order)
+                parts = [torch.empty_like(grad) for _ in range(world)]
+                dist.all_gather(parts, grad.contiguous())
+                total = parts[0].clone()
+                for p in parts[1:]:
+                    total.add_(p)
+                return (total - ref[name].grad).abs().max().item() / max(ref[name].grad.abs().max().item(), 1e-6)
 
             o, g = run()
             o2, g2 = run()
@@ -108,16 +121,21 @@ def main() -> int:
             claims[f"{tag}.fwd"] = bitwise_equal(o, ref_o.detach()[rows])
             for n in LEAVES:
                 claims[f"{tag}.bwd.d{n}"] = bitwise_equal(g[n], ref[n].grad[rows])
-            for n in PARAMS:   # rank-ordered sum of the per-rank partials (ordered_sum's order)
-                parts = [torch.empty_like(g[n]) for _ in range(world)]
-                dist.all_gather(parts, g[n].contiguous())
-                total = parts[0].clone()
-                for p in parts[1:]:
-                    total.add_(p)
-                err = (total - ref[n].grad).abs().max().item() / max(ref[n].grad.abs().max().item(), 1e-6)
-                claims[f"{tag}.params.d{n}"] = err < 2e-2
+            for n in PARAMS:
+                claims[f"{tag}.params.d{n}"] = rank_sum_error(n, g[n]) < 2e-2
             claims[f"{tag}.deterministic"] = bitwise_equal(o2, o) and all(bitwise_equal(g2[n], g[n]) for n in g)
             claims[f"{tag}.replay"] = bitwise_equal(o3, o) and all(bitwise_equal(g3[n], g[n]) for n in g)
+            if shape == "35b-tp4":
+                # Only some (or no) core inputs train: both ends of every link still agree on whether a cotangent
+                # travels back. A missing send leaves the lower rank waiting in its backward (this script then
+                # never prints: run it under ``timeout``); the trainable inputs' gradients still match CP=1.
+                for label, train in (("A_log", ("A_log",)), ("q", ("q",)), ("ab_dt", ("a", "b", "dt_bias")),
+                                     ("none", ())):
+                    of, gf = run(train=train)
+                    ok = bitwise_equal(of, o) and all(gf[n] is None for n in LEAVES + PARAMS if n not in train)
+                    ok = ok and all(bitwise_equal(gf[n], g[n]) for n in LEAVES if n in train)
+                    ok = ok and all(rank_sum_error(n, gf[n]) < 2e-2 for n in PARAMS if n in train)
+                    claims[f"{tag}.frozen.{label}"] = bool(ok)
     torch.cuda.synchronize()
     transport.flush()
     dist.barrier()
