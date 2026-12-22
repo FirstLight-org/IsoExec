@@ -27,7 +27,12 @@ def _restore_exported_flags(monkeypatch):
         monkeypatch.setenv(key, os.environ.get(key, ""))
 
 
-@pytest.mark.parametrize("overrides, steps", [((), None), (("trainer.total_training_steps=3",), 3)])
+@pytest.mark.parametrize("overrides, steps", [
+    ((), None),
+    (("++isoexec.multi_step=true",), None),
+    (("trainer.total_training_steps=3",), 3),
+    (("trainer.total_training_steps=1", "++isoexec.multi_step=true"), 1),
+])
 def test_training_accepts_verl_epoch_and_step_budgets(overrides, steps):
     from isoexec.integrations.verl import config as ix
     from isoexec.integrations.verl.trainer import validate_multistep_trainer_config
@@ -38,6 +43,29 @@ def test_training_accepts_verl_epoch_and_step_budgets(overrides, steps):
     assert cfg.trainer.total_training_steps == steps
     assert cfg.trainer.v1.trainer_mode == ix.MULTI_STEP_TRAINER_MODE
     validate_multistep_trainer_config(cfg)
+
+
+def test_verl_resolves_unset_steps_after_dataloader_sizing():
+    from typing import Any
+
+    from isoexec.integrations.verl import config as ix
+    from isoexec.integrations.verl.trainer import IsoExecPPOTrainerSyncMultiStep, validate_multistep_trainer_config
+
+    cfg = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.total_epochs=3",
+                   "data.train_batch_size=64", "actor_rollout_ref.actor.ppo_mini_batch_size=32")
+    ix.apply(cfg)
+    assert cfg.trainer.v1.trainer_mode == ix.MULTI_STEP_TRAINER_MODE
+    validate_multistep_trainer_config(cfg)
+    # Exercise verl's scheduling code without constructing Ray actors or GPU workers.
+    trainer: Any = object.__new__(IsoExecPPOTrainerSyncMultiStep)
+    trainer.config = cfg
+    trainer.parameter_sync_step = 1
+    trainer._init_builtin_dataloaders = lambda: None
+    trainer._init_dataloader()
+    assert trainer.total_training_steps is None
+    trainer._apply_train_dataloader_info({"steps_per_epoch": 4, "train_dataset_size": 256})
+    assert trainer.total_training_steps == 12
+    assert cfg.actor_rollout_ref.actor.optim.total_training_steps == 12
 
 
 def test_flag_defaults_off_and_expands_every_component(monkeypatch):

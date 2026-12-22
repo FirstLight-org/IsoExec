@@ -21,7 +21,7 @@ DeepSeek-V4.1-Flash text training and inference on B200 are available in the
 
 ## Quickstart
 
-Run one GRPO update on GSM8K with Qwen3.5-0.8B on one H100 or H200. Choose
+Run GRPO on GSM8K with Qwen3.5-0.8B on one H100 or H200. Choose
 [SkyRL](#skyrl-example) or [verl](#verl-example). Both examples use Megatron for training and
 vLLM Model Runner V2 for rollout. Both log locally by default.
 
@@ -71,32 +71,36 @@ export FIXTURE_DIR="$ISOEXEC_ROOT/data/verl-gsm8k"
 python examples/verl_mrv2/make_fixture.py --out "$FIXTURE_DIR" --tokenizer "$MODEL_PATH"
 ```
 
-Case 1 uses four prompts and five responses per prompt. Check the configuration first, then run the
-update. Each attempt needs a fresh local directory. The launcher reserves 32 GiB for Ray's object
+Case 1 uses four prompts and five responses per prompt. The example below runs two training steps.
+Each attempt needs a fresh local directory. The launcher reserves 32 GiB for Ray's object
 store by default. Set `RAY_OBJECT_STORE_BYTES` to adjust it for your host.
 
 ```bash
 export CASE=1
+export TRAINING_STEPS=2
 export RUN_DIR="$(mktemp -d /tmp/isoexec-verl.XXXXXX)"
 export ATTEMPT_ID="$(basename "$RUN_DIR")"
 DRY_RUN=1 RUN_DIR="$RUN_DIR/check" bash examples/verl_mrv2/run_case.sh
 bash examples/verl_mrv2/run_case.sh
-python examples/verl_mrv2/collect_receipt.py --run-dir "$RUN_DIR" --case "$CASE" --out "$RUN_DIR/receipt.json"
+grep 'step_complete' "$RUN_DIR/evidence/receipts/lifecycle.jsonl"
 ```
 
-The configuration check prints `"dry_check": "PASS"`. After training, check for `"passed": true` in
-`receipt.json`. This requires full-vocabulary comparisons before and after one optimizer update.
+The dry run prints `"dry_check": "PASS"`. Each training step compares full-vocabulary logprobs
+before the update and records a `step_complete` event after weight sync.
 
-For regular verl training, leave `trainer.total_training_steps` unset to let verl derive the
-step count from the dataloader and `trainer.total_epochs`, or set a positive step count.
-Only an explicit `trainer.total_training_steps=1` selects the one-update comparison by default.
-`++isoexec.multi_step=true` also selects regular training for a one-step run. Use a fresh
-`ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR` shared by the colocated workers for each run.
+Leave `TRAINING_STEPS` unset or set it to `null` to let verl calculate the step count from the
+dataloader and `trainer.total_epochs`. The launcher selects `++isoexec.multi_step=true` for regular
+training. When invoking verl directly, `isoexec.enable=true` also selects this mode automatically
+when `trainer.total_training_steps` is unset or greater than one. Give the colocated workers a fresh
+`ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR` for each run.
 
-The example launcher keeps full-vocabulary comparisons enabled. It defaults to one update.
-Set `TRAINING_STEPS=3` or `TRAINING_STEPS=null` for regular training with the same fixture.
-For those runs, check the `step_complete` events in `evidence/receipts/lifecycle.jsonl`.
-`collect_receipt.py` checks the one-update example only.
+For a one-update check, set `TRAINING_STEPS=1` before the dry run and launch. This selects
+`trainer.total_training_steps=1` and adds a second rollout and comparison after the update.
+Run the following command instead of checking `step_complete` and look for `"passed": true`.
+
+```bash
+python examples/verl_mrv2/collect_receipt.py --run-dir "$RUN_DIR" --case "$CASE" --out "$RUN_DIR/receipt.json"
+```
 
 ## Supported Models and Hardware
 

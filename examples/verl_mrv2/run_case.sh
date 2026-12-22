@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One verl GRPO qualification case by default. Set TRAINING_STEPS to a larger
-# integer for training or null to let verl derive the step count from the data.
+# Regular verl GRPO training by default. Leave TRAINING_STEPS unset or null to
+# derive the step count from the data and epochs. Use 1 for qualification.
 #
 # isoexec.enable=true selects IsoExec's engine, vLLM V2 server and trainer (isoexec.integrations.verl.config).
 # Qualification lifecycle (isoexec.integrations.verl.trainer): W0 sync -> worker acks -> rollout ->
@@ -36,16 +36,17 @@
 set -euo pipefail
 
 : "${CASE:?}" "${MODEL_PATH:?}" "${FIXTURE_DIR:?}" "${RUN_DIR:?}" "${ATTEMPT_ID:?}"
-TRAINING_STEPS="${TRAINING_STEPS:-1}"
-# The four prompts fill one training batch. verl stops at either limit, so
-# the epoch budget must allow every requested step on this fixture.
-if [[ "$TRAINING_STEPS" == null ]]; then
-  epochs=1
-elif [[ "$TRAINING_STEPS" =~ ^[1-9][0-9]*$ ]]; then
-  epochs="$TRAINING_STEPS"
-else
-  echo "TRAINING_STEPS must be null or a positive integer" >&2
-  exit 2
+TRAINING=()
+if [[ "${TRAINING_STEPS:-null}" != null ]]; then
+  if ! [[ "$TRAINING_STEPS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "TRAINING_STEPS must be null or a positive integer" >&2
+    exit 2
+  fi
+  # The four prompts fill one batch, and verl stops at either limit.
+  TRAINING+=("trainer.total_training_steps=$TRAINING_STEPS" "trainer.total_epochs=$TRAINING_STEPS")
+fi
+if [[ "${TRAINING_STEPS:-}" != 1 ]]; then
+  TRAINING+=(++isoexec.multi_step=true)
 fi
 wandb=false
 logging=('trainer.logger=["console"]')
@@ -162,7 +163,7 @@ python "${ENTRY[@]}" \
   actor_rollout_ref.rollout.prompt_length=512 actor_rollout_ref.rollout.response_length=1024 \
   actor_rollout_ref.rollout.gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-$GPU_MEM_DEFAULT}" \
   ${ENGINE_KWARGS[@]+"${ENGINE_KWARGS[@]}"} \
-  "trainer.total_training_steps=$TRAINING_STEPS" "trainer.total_epochs=$epochs" \
+  "${TRAINING[@]}" \
   trainer.test_freq=-1 trainer.save_freq=-1 trainer.critic_warmup=0 \
   trainer.val_before_train=False \
   trainer.n_gpus_per_node=$NGPU trainer.nnodes=1 \

@@ -58,20 +58,28 @@ def test_verl_receipt_requires_tracking_only_for_online_and_legacy_runs(tmp_path
     assert receipt["passed"] is False  # A launch without comparison evidence cannot pass.
 
 
-@pytest.mark.parametrize("steps, expected", [("1", 1), ("null", None), ("3", 3)])
+@pytest.mark.parametrize("steps, expected", [(None, None), ("null", None), ("1", 1), ("3", 3)])
 def test_verl_case_three_dry_run_uses_four_workers_without_engine_context_parallelism(tmp_path, steps, expected):
     if importlib.util.find_spec("verl") is None:
         pytest.skip("needs the verl checkout examples/verl_mrv2/run_case.sh names")
     import verl
 
     env = dict(os.environ, CASE="3", MODEL_PATH="model", FIXTURE_DIR="data", RUN_DIR=str(tmp_path),
-               ATTEMPT_ID="test", VERL_ROOT=str(Path(verl.__file__).resolve().parents[1]), DRY_RUN="1",
-               TRAINING_STEPS=steps)
+               ATTEMPT_ID="test", VERL_ROOT=str(Path(verl.__file__).resolve().parents[1]), DRY_RUN="1")
+    if steps is None:
+        env.pop("TRAINING_STEPS", None)
+    else:
+        env["TRAINING_STEPS"] = steps
     result = subprocess.run(["bash", VERL / "run_case.sh"], env=env, capture_output=True, text=True, check=True)
     status = json.loads(result.stdout.splitlines()[-1])
     assert status["dry_check"] == "PASS" and status["full_rows"]
     assert status["total_training_steps"] == expected
-    assert status["total_epochs"] == (expected or 1)
+    if expected is None:
+        from isoexec.integrations.verl.tests.test_verl_enable_flag_cpu import _compose
+
+        assert status["total_epochs"] == _compose("model_engine=megatron").trainer.total_epochs
+    else:
+        assert status["total_epochs"] == expected
     assert status["trainer_mode"] == ("isoexec_sync" if expected == 1 else "isoexec_sync_multistep")
     assert status["rollout_workers_per_replica"] == 4 and status["replicas"] == 1
     assert status["rollout_tp"] == status["rollout_pp"] == 2

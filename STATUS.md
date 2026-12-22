@@ -51,8 +51,9 @@ update are recorded in the
 
 `make run-tiny` repeats a one-GPU, one-step GRPO run of Qwen3.5-0.8B on GSM8K.
 
-The verl integration runs on Model Runner V2 (CUDA-graph mode `FULL_AND_PIECEWISE`). Its
-qualification cases (dense, MoE, Qwen1.5-MoE) are launched by `examples/verl_mrv2/run_case.sh`:
+The verl integration runs on Model Runner V2 (CUDA-graph mode `FULL_AND_PIECEWISE`).
+`examples/verl_mrv2/run_case.sh` defaults to regular training with the step count derived by verl.
+Set `TRAINING_STEPS=1` for the one-update qualification cases (dense, MoE, Qwen1.5-MoE) with
 W0 weight sync, a rollout whose every full-vocabulary row is compared with Megatron rescoring, one
 optimizer update, W1 sync and a second comparison.
 
