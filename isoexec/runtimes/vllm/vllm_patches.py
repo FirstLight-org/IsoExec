@@ -886,7 +886,7 @@ def _v2_fused_sampler_plan(sampler, logits, idx_mapping_np, supports, override=N
     if override is not None:
         return None, f"sampler_override:{override}"
     if sampler.use_fp64_gumbel:
-        # The SM100 decode sampler draws FP32 Gumbel noise only.
+        # IsoExec models reject this at startup. The process-wide hook can also see native vLLM models.
         return None, "fp64_gumbel"
     states = sampler.sampling_states
     dims = sampler.get_logprobs_dims(idx_mapping_np)

@@ -122,6 +122,9 @@ python examples/verl_mrv2/collect_receipt.py --run-dir "$RUN_DIR" --case "$CASE"
   qualification cases.
 - **[SkyRL](#skyrl-example).** IsoExec runs inside SkyRL through SkyRL's `isoexec` config field, as below.
 
+Both integrations reject vLLM's `use_fp64_gumbel=True` before starting workers. Leave it unset or
+set it to `False` for FP32 Gumbel sampling. Disabling the fused sampler does not lift this restriction.
+
 ## SkyRL
 
 IsoExec runs inside [SkyRL](https://github.com/FirstLight-org/SkyRL/tree/main), installed as in the

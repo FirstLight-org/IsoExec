@@ -19,7 +19,12 @@ from isoexec.runtimes.precision import pin_fp32_ieee
 from . import model
 from .registration import model_engine_settings
 from .scoring_temperature import install as install_scoring_temperature
-from .validation import kv_cache_refusal, parallel_config_context_parallel_refusal, structured_outputs_refusal
+from .validation import (
+    kv_cache_refusal,
+    parallel_config_context_parallel_refusal,
+    structured_outputs_refusal,
+    validate_gumbel_sampling,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -74,6 +79,7 @@ class DenseVllmModel(model.VllmModel, SupportsMRoPE, SupportsPP):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         from isoexec.core import load_timers
 
+        validate_gumbel_sampling(getattr(vllm_config.model_config, "use_fp64_gumbel", False))
         lap = load_timers.Lap()
         settings = (vllm_config.additional_config or {}).get("isoexec") or {}
         source = ModelSource.from_dict(settings.get("model_source"))

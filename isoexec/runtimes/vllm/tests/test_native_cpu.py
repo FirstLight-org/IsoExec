@@ -155,6 +155,15 @@ def test_native_registration_selects_the_dense_class_without_gdn(native_registry
     assert registration.NATIVE_DENSE_ARCH not in configs.MODELS_CONFIG_MAP
 
 
+def test_native_model_refuses_fp64_gumbel_before_construction(native_registry, vllm_config):
+    from isoexec.checks import Refusal
+
+    native = import_module("isoexec.runtimes.vllm.factory")
+    vllm_config.model_config.use_fp64_gumbel = True
+    with pytest.raises(Refusal, match="use_fp64_gumbel=True"):
+        native.VllmModel(vllm_config=vllm_config)
+
+
 @pytest.mark.parametrize("field,value,reason", [
     ("structured_outputs_config.backend", "xgrammar", "grammar bitmask"),
     ("cache_config.cache_dtype", "fp8", "cache_dtype='fp8'"),

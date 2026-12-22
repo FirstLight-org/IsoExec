@@ -92,6 +92,27 @@ def test_flag_defaults_off_and_expands_every_component(monkeypatch):
     assert isoexec_config.apply(enabled) == []
 
 
+@pytest.mark.parametrize("key", ["use_fp64_gumbel", "use-fp64-gumbel"])
+@pytest.mark.parametrize("steps", ["1", "null"])
+def test_fp64_gumbel_refused_before_ray(key, steps):
+    from isoexec.checks import Refusal
+    from isoexec.integrations.verl import config as ix
+
+    cfg = _compose("model_engine=megatron", "isoexec.enable=true", f"trainer.total_training_steps={steps}",
+                   f"++actor_rollout_ref.rollout.engine_kwargs.vllm.{key}=true")
+    with pytest.raises(Refusal, match="use_fp64_gumbel=True"):
+        ix.apply(cfg)
+
+
+def test_fp64_gumbel_disabled_is_allowed():
+    from isoexec.integrations.verl import config as ix
+
+    cfg = _compose("model_engine=megatron", "isoexec.enable=true",
+                   "++actor_rollout_ref.rollout.engine_kwargs.vllm.use_fp64_gumbel=false")
+    ix.apply(cfg)
+    assert cfg.actor_rollout_ref.rollout.engine_kwargs.vllm.use_fp64_gumbel is False
+
+
 def test_async_scheduling_follows_gdn_state_ownership(monkeypatch):
     from isoexec.integrations.verl import config as isoexec_config
 

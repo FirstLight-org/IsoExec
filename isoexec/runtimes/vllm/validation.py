@@ -6,10 +6,23 @@ from typing import TYPE_CHECKING, Any, Mapping
 
 import torch
 
+from isoexec.checks import Refusal
 from isoexec.ops.attention.spec import KV_DTYPE
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+
+def validate_gumbel_sampling(use_fp64_gumbel: bool) -> None:
+    """IsoExec supports FP32 Gumbel sampling only, regardless of the sampler selected for a step."""
+    if use_fp64_gumbel:
+        raise Refusal("IsoExec does not support use_fp64_gumbel=True. Set use_fp64_gumbel=False or disable IsoExec.")
+
+
+def validate_sampler_kwargs(engine_kwargs: Mapping[str, Any] | None) -> None:
+    """vLLM accepts both the Python and CLI spelling of the option."""
+    kwargs = engine_kwargs or {}
+    validate_gumbel_sampling(bool(kwargs.get("use_fp64_gumbel") or kwargs.get("use-fp64-gumbel")))
 
 
 def structured_outputs_refusal(vllm_config: VllmConfig) -> str | None:
@@ -72,26 +85,25 @@ def parallel_config_context_parallel_refusal(parallel_config: Any) -> str | None
                                     getattr(parallel_config, "decode_context_parallel_size", 1))
 
 
-def install_context_parallel_refusal(native_architectures: tuple[str, ...]) -> None:
-    """Refuse prefill/decode context parallelism for the IsoExec native architectures while vLLM builds its
+def install_model_config_checks(native_architectures: tuple[str, ...]) -> None:
+    """Check the resolved sampling and parallel settings for IsoExec architectures while vLLM builds its
     engine configuration (``ModelConfig.verify_with_parallel_config``, run by ``VllmConfig`` on the driver,
     before any worker starts), whatever front end constructs the engine. Other models keep vLLM's checks.
     """
     from vllm.config.model import ModelConfig
 
-    from isoexec.checks import Refusal
-
     verify = ModelConfig.verify_with_parallel_config
-    if getattr(verify, "_isoexec_cp_refusal", False):
+    if getattr(verify, "_isoexec_config_checks", False):
         return
     native = frozenset(native_architectures)
 
     def verify_with_parallel_config(self, parallel_config):
         if native & set(getattr(self, "architectures", None) or ()):
+            validate_gumbel_sampling(getattr(self, "use_fp64_gumbel", False))
             refusal = parallel_config_context_parallel_refusal(parallel_config)
             if refusal is not None:
                 raise Refusal(refusal)
         return verify(self, parallel_config)
 
-    setattr(verify_with_parallel_config, "_isoexec_cp_refusal", True)
+    setattr(verify_with_parallel_config, "_isoexec_config_checks", True)
     ModelConfig.verify_with_parallel_config = verify_with_parallel_config

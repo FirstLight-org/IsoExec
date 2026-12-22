@@ -155,6 +155,9 @@ def apply(config: Any) -> list[str]:
     """Write the IsoExec settings into ``config`` in place; return ``key: old -> new`` for each change."""
     from omegaconf import OmegaConf, open_dict
 
+    from isoexec.runtimes.vllm.validation import validate_sampler_kwargs
+
+    validate_sampler_kwargs(OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm"))
     if config.get("model_engine", "megatron") not in (None, "megatron") and "model_engine" in config:
         raise ValueError(f"isoexec.enable=true requires model_engine=megatron, got {config.model_engine!r}")
     changes = []

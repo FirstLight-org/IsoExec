@@ -1,7 +1,7 @@
 """Prefill and decode context parallelism for IsoExec softmax attention on vLLM Model Runner V2.
 
 Status: NOT ADMITTED. Engine context parallelism is refused for IsoExec models while vLLM builds its
-engine configuration (``validation.install_context_parallel_refusal``, ``register_native``), so
+engine configuration (``validation.install_model_config_checks``, ``register_native``), so
 ``Settings.from_config`` is always ``None`` at binding time and nothing below runs; ``install_admission``
 is not installed. Kept as the starting point for engine CP. Known gap found on GPU: under PCP, V2's
 MRoPE positions (``RopeState.prepare_positions``) of a local batch restart every chunk at the request's
