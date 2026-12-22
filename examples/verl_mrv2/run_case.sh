@@ -30,7 +30,8 @@
 # An all-equal batch has zero GRPO advantage, so the update would not change any weight.
 # Case 3 uses TP2 PP2 on four engine workers. Engine prefill/decode context parallelism is unsupported.
 # DRY_RUN=1 composes the config, expands isoexec.enable and runs IsoExec's validators (no Ray, no GPU).
-# Optional: RAY_OBJECT_STORE_BYTES, RAY_ENABLE_UV_RUN_RUNTIME_ENV, WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
+# Optional: RAY_OBJECT_STORE_BYTES, RAY_ENABLE_UV_RUN_RUNTIME_ENV, RAY_USAGE_STATS_ENABLED,
+# WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
 # (every other inherited RAY_* variable is dropped, see the private Ray instance below)
 set -euo pipefail
 
@@ -95,7 +96,7 @@ eval "$flags"   # IsoExec engine/trainer flags, V2 runner
 # variables the header lists.
 for name in $(compgen -e RAY_); do
   case "$name" in
-    RAY_OBJECT_STORE_BYTES|RAY_ENABLE_UV_RUN_RUNTIME_ENV) ;;
+    RAY_OBJECT_STORE_BYTES|RAY_ENABLE_UV_RUN_RUNTIME_ENV|RAY_USAGE_STATS_ENABLED) ;;
     *) unset "$name" ;;
   esac
 done
