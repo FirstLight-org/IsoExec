@@ -25,6 +25,80 @@ def test_a_supported_mesh_is_not_refused():
     assert config._refuse(_args(context_parallel_size=2, load="/models/x")) == []
 
 
+def _cp_moe_args(**overrides):
+    values = dict(tensor_model_parallel_size=2, sequence_parallel=True, context_parallel_size=2,
+                  expert_model_parallel_size=4, expert_tensor_parallel_size=1, pipeline_model_parallel_size=1,
+                  data_parallel_size=1)
+    return _args(**{**values, **overrides})
+
+
+def test_prepare_args_keeps_the_trainer_and_engine_moe_meshes(tmp_path):
+    (tmp_path / "config.json").write_text('{"architectures": ["Qwen3_5MoeForConditionalGeneration"]}')
+    args = _cp_moe_args(
+        hf_checkpoint=str(tmp_path), isoexec_model_package="isoexec.models.qwen3_5_moe",
+        sglang_tp_size=4, sglang_ep_size=4, sglang_max_running_requests=48, sglang_context_length=4096,
+        data_pad_size_multiplier=128, use_dynamic_batch_size=True, max_tokens_per_gpu=4096,
+        isoexec_gate_dir=str(tmp_path / "receipts"), isoexec_overlap=True, isoexec_max_optimizer_steps=None,
+        isoexec_verify_weights=False, isoexec_full_logprobs=False, isoexec_fault=None,
+        rollout_env_vars={}, train_env_vars={},
+    )
+    config.prepare_args(args)
+    assert args.sequence_parallel
+    assert (args.tensor_model_parallel_size, args.context_parallel_size, args.expert_model_parallel_size) == (2, 2, 4)
+    assert (args.sglang_tp_size, args.sglang_ep_size) == (4, 4)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"expert_model_parallel_size": 1, "expert_tensor_parallel_size": 2},
+    {"tensor_model_parallel_size": 1, "sequence_parallel": False, "expert_model_parallel_size": 2},
+    {"data_parallel_size": 2, "expert_model_parallel_size": 8},
+])
+def test_cp2_with_sp_or_ep(overrides):
+    assert config._refuse(_cp_moe_args(**overrides)) == []
+
+
+@pytest.mark.parametrize("overrides, reason", [
+    ({"allgather_cp": True}, "allgather_cp"),
+    ({"tensor_model_parallel_size": 1, "expert_model_parallel_size": 2}, "sequence_parallel"),
+    ({"sequence_parallel": False}, "sequence_parallel"),
+    ({"expert_model_parallel_size": 8}, "expert_model_parallel_size=8 must divide"),
+    ({"expert_tensor_parallel_size": 2}, "expert_tensor_parallel_size"),
+    ({"pipeline_model_parallel_size": 2}, "pipeline_model_parallel_size"),
+])
+def test_cp_moe_mesh_refusals(overrides, reason):
+    refusals = config._refuse(_cp_moe_args(**overrides))
+    assert len(refusals) == 1 and refusals[0].startswith(reason)
+
+
+def test_cp2_predictor_rows_match_slime_slices(monkeypatch):
+    """A padded pack with responses crossing zigzag cuts and a sample seen by only one CP rank."""
+    cp_utils = pytest.importorskip("slime.backends.megatron_utils.cp_utils")
+    import torch
+    from megatron.core import mpu
+    from isoexec.integrations.slime.prescore import _owned_predictors
+
+    totals, responses = [5, 8, 11], [1, 7, 8]
+    monkeypatch.setattr(mpu, "get_context_parallel_world_size", lambda: 2)
+    seen = []
+    for rank in range(2):
+        monkeypatch.setattr(mpu, "get_context_parallel_rank", lambda rank=rank: rank)
+        expected_rows, expected_owners = [], []
+        offset = 0
+        for sample, (total, response) in enumerate(zip(totals, responses, strict=True)):
+            # The final prompt token predicts response position zero. Exclude padding and the last token.
+            indices = torch.arange(total) - (total - response - 1)
+            local = cp_utils.slice_with_cp(indices, -1)
+            expected_rows.extend(offset + i for i, j in enumerate(local.tolist()) if 0 <= j < response)
+            positions = cp_utils.slice_log_prob_with_cp(list(range(response)), total, response)
+            expected_owners.extend((sample, j) for j in positions)
+            offset += len(local)
+        rows, owners = _owned_predictors(totals, responses)
+        assert rows == expected_rows
+        assert owners == expected_owners
+        seen.extend(owners)
+    assert sorted(seen) == [(sample, j) for sample, length in enumerate(responses) for j in range(length)]
+
+
 @pytest.mark.parametrize("overrides, reason", [
     ({"context_parallel_size": 4}, "context_parallel_size>2"),
     ({"use_rollout_logprobs": True}, "use_rollout_logprobs"),

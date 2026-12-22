@@ -10,8 +10,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
@@ -43,6 +43,19 @@ if TYPE_CHECKING:
 FULL_LOGPROBS_KEY = "full_logprobs"
 #: ``get_weights_by_name`` name that returns the last weight-update round's receipt.
 WEIGHT_RECEIPT_NAME = "isoexec.weight_update_receipt"
+
+
+def _allocate_engine_tensors(model: nn.Module, device: torch.device) -> None:
+    """Allocate held experts once inside SGLang's weight pool, before loading checkpoint bytes."""
+    from isoexec.ops.mm.packed_proj import engine_proj_banks
+    from isoexec.ops.moe import materialize_meta_experts
+
+    body = model.get_submodule("body")
+    before = set(body.parameters())
+    cast(Callable[[nn.Module, torch.device], int], materialize_meta_experts)(body, device)
+    packed = set(body.parameters()) - before
+    allocate_tensors(model, device=device, preallocated=packed,
+                     parameter_banks=engine_proj_banks(body, claimed=packed))
 
 
 def _head_stand_in():
@@ -178,10 +191,8 @@ class SglangModel(nn.Module):
         # leave freed blocks in the allocator's cache, and a tensor carved out of one keeps the whole block
         # reserved; members packed after allocation do the same to the segments they shared. So the cache goes
         # back to the device first, and packed projection sites are allocated as their packed buffers.
-        from isoexec.ops.mm.packed_proj import engine_proj_banks
-
         torch.cuda.empty_cache()
-        allocate_tensors(self, device=device, parameter_banks=engine_proj_banks(self.body))
+        _allocate_engine_tensors(self, device)
         bind_body_ops(self.body, tp_group=self._tp_group, placement=placement)
         # Residual join + pre-norm pairs run as one fused kernel: the same pass, on the same captured graph,
         # as the trainer and the vLLM engine (bit-identical), before CUDA graph capture records the launches.
