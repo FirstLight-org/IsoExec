@@ -99,10 +99,6 @@ The configuration check prints `"dry_check": "PASS"`. After training, check for 
 | Qwen3 | Hopper | `isoexec.models.qwen3` | `Qwen/Qwen3-8B` |
 | Qwen3 MoE | Hopper | `isoexec.models.qwen3_moe` | `Qwen/Qwen3-30B-A3B` |
 
-In this table, Hopper refers to H100 and H200 (SM90), and Blackwell refers to B200 (SM100).
-The [managed runtime](environments/default.toml) does not support B300 (SM103).
-See [STATUS.md](STATUS.md#native-qualification) for tested configurations and limits.
-
 ## Integrations
 
 - **[verl](#verl-example).** `isoexec.enable=true` on verl's Megatron/vLLM GRPO trainer selects IsoExec's Megatron
