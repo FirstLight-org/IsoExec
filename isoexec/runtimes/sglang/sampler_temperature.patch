@@ -1,0 +1,42 @@
+Optional SGLang patch (python/sglang/srt/layers/sampler.py, SGLang 0.5.23): route the standard and
+Ascend temperature scaling through one overridable ``Sampler._apply_temperature``. The default keeps the
+in-place division, including its rounding and non-finite behavior. With it applied,
+ISOEXEC_SAMPLER_TEMP_SKIP can skip the division for unit temperatures; without it the division stays.
+
+Apply from the SGLang source root: git apply <this file>  (or patch -p1)
+
+diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
+index d44d697a..22e12298 100644
+--- a/python/sglang/srt/layers/sampler.py
++++ b/python/sglang/srt/layers/sampler.py
+@@ -145,6 +145,12 @@ class Sampler(nn.Module):
+         sanitize_nan_logits(logits, "sampler: next_token_logits")
+         return logits
+ 
++    def _apply_temperature(
++        self, logits: torch.Tensor, sampling_info: SamplingBatchInfo
++    ) -> None:
++        """Apply the batch temperature in place before probability computation."""
++        logits.div_(sampling_info.temperatures)
++
+     def forward(
+         self,
+         logits_output: LogitsProcessorOutput,
+@@ -272,7 +278,7 @@ class Sampler(nn.Module):
+                     logprobs = logprobs_via_logsoftmax_kernel
+             else:
+                 # Standard path: do softmax and sample from probs.
+-                logits.div_(sampling_info.temperatures)
++                self._apply_temperature(logits, sampling_info)
+ 
+                 # Deterministic inference must derive the returned logprobs
+                 # from F.log_softmax — the same kernel prefill rescoring uses —
+@@ -703,7 +709,7 @@ class Sampler(nn.Module):
+             A tuple of (batch_next_token_ids, logprobs). logprobs is None
+             when return_logprob is False or SGLANG_RETURN_ORIGINAL_LOGPROB is set.
+         """
+-        logits.div_(sampling_info.temperatures)
++        self._apply_temperature(logits, sampling_info)
+         batch_next_token_ids = self._sample_from_logits(
+             logits, sampling_info, simple_sampling_case, positions
+         )
