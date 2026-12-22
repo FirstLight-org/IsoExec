@@ -6,8 +6,8 @@ IsoExec components together, so a run cannot be half IsoExec:
 - ``actor_rollout_ref.model.external_lib`` imports :mod:`isoexec.integrations.verl.register` in the
   task runner and every worker (IsoExec Megatron engine, ``isoexec_sync`` trainer);
 - ``rollout.agent.custom_async_server`` selects the IsoExec vLLM Model Runner V2 server;
-- An explicit one-step run selects qualification. Other runs use the multi-step
-  trainer, including when verl derives the step count from the dataloader.
+- A single step with one full-batch update defaults to qualification. Other runs use
+  regular training, including when verl derives the step count from the dataloader.
 
 It also sets the settings those components require (raw logprobs, CUDA graphs on,
 recomputed old log probs, no fused kernels). Chunked prefill and prefix caching keep the caller's
@@ -164,13 +164,18 @@ def apply(config: Any) -> list[str]:
     steps = OmegaConf.select(config, "trainer.total_training_steps")
     if steps is not None and (type(steps) is not int or steps < 1):
         raise ValueError(f"trainer.total_training_steps must be null or a positive integer, got {steps!r}")
-    # The dataloader is not available here. Leave null intact for verl to resolve.
-    multi_step = OmegaConf.select(config, "isoexec.multi_step", default=steps != 1)
+    # A single trainer step can include multiple PPO updates. Only the one-update
+    # case can produce qualification receipts. Leave unset step counts for verl.
+    one_update = (steps == 1
+                  and config.actor_rollout_ref.actor.ppo_mini_batch_size == config.data.train_batch_size
+                  and config.actor_rollout_ref.actor.ppo_epochs == 1)
+    multi_step = OmegaConf.select(config, "isoexec.multi_step", default=not one_update)
     if type(multi_step) is not bool:
         raise ValueError(f"isoexec.multi_step must be a boolean, got {multi_step!r}")
-    if not multi_step and steps != 1:
-        raise ValueError("isoexec.multi_step=false selects one-update qualification. "
-                         "Omit the override for epoch-based or multi-step training.")
+    if not multi_step and not one_update:
+        raise ValueError("isoexec.multi_step=false selects one-update qualification, which requires "
+                         "total_training_steps=1, ppo_epochs=1 and ppo_mini_batch_size=train_batch_size. "
+                         "Omit the override for regular training.")
     required = dict(REQUIRED)
     if multi_step:
         # N-step training (trainer.IsoExecPPOTrainerSyncMultiStep) compares every step's rollout and

@@ -29,6 +29,13 @@ from . import full_distribution as fd
 from .config import MULTI_STEP_TRAINER_MODE, TRAINER_MODE
 
 
+def _validate_ppo_sizes(actor: Any) -> None:
+    for name in ("ppo_mini_batch_size", "ppo_epochs"):
+        value = getattr(actor, name)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"actor_rollout_ref.actor.{name} must be a positive integer, got {value!r}")
+
+
 def validate_trainer_config(config: Any) -> None:
     """The one-update qualification lifecycle; anything else is refused before workers start."""
     trainer, actor = config.trainer, config.actor_rollout_ref.actor
@@ -36,6 +43,7 @@ def validate_trainer_config(config: Any) -> None:
     from .rollout import refuse_engine_context_parallel
 
     refuse_engine_context_parallel(rollout)  # before any worker starts
+    _validate_ppo_sizes(actor)
     required = {
         "trainer.total_training_steps": (trainer.total_training_steps, 1),
         "trainer.val_before_train": (bool(trainer.get("val_before_train", True)), False),
@@ -77,8 +85,7 @@ def validate_multistep_trainer_config(config: Any) -> None:
             raise ValueError(f"IsoExec multi-step training requires {name}={expected!r}, got {value!r}")
     if trainer.get("save_freq", -1) > 0:
         raise ValueError("IsoExec multi-step training requires trainer.save_freq<=0 (checkpointing is not qualified)")
-    if config.data.train_batch_size % actor.ppo_mini_batch_size:
-        raise ValueError("IsoExec multi-step training requires ppo_mini_batch_size to divide train_batch_size")
+    _validate_ppo_sizes(actor)
     if rollout.n < 1 or config.data.get("gen_batch_size") not in (None, config.data.train_batch_size):
         raise ValueError("IsoExec multi-step training requires gen_batch_size == train_batch_size")
     mismatch_policy(config)
@@ -198,14 +205,21 @@ def verify_optimizer_steps(root: Path, expected_ranks: int, first: int, last: in
     """Every trainer rank recorded exactly the native updates ``first..last`` (1-based, inclusive)."""
     events = [event for path in sorted((root / "receipts").glob("optimizer-rank*.jsonl")) for event in _jsonl(path)
               if first <= event["step"] <= last]
-    per_rank = Counter(event["rank"] for event in events)
-    expected = last - first + 1
-    if len(per_rank) != expected_ranks or any(count != expected for count in per_rank.values()):
+    per_rank: dict[int, list[int]] = defaultdict(list)
+    for event in events:
+        per_rank[event["rank"]].append(event["step"])
+    expected = list(range(first, last + 1))
+    if (not expected or set(per_rank) != set(range(expected_ranks))
+            or any(steps != expected for steps in per_rank.values())):
         raise Refusal(f"optimizer: expected updates {first}..{last} on each of {expected_ranks} ranks, "
                       f"found {dict(per_rank)}")
-    if not all(event["changed"] for event in events):
-        raise Refusal("optimizer: a trainer rank's local parameters did not change across an update")
-    return {"ranks": len(per_rank), "updates": expected,
+    # A mini-batch can carry zero advantages. Require a change on every rank over
+    # the training step, then check the synced weights against the prior version.
+    changed = {event["rank"] for event in events if event["changed"]}
+    if changed != set(per_rank):
+        raise Refusal(f"optimizer: no parameter change on ranks {sorted(set(per_rank) - changed)} "
+                      f"across updates {first}..{last}")
+    return {"ranks": len(per_rank), "updates": len(expected),
             "grad_norm": sorted({event["grad_norm"] for event in events if event["step"] == last})}
 
 
@@ -251,6 +265,11 @@ def batch_learning_signal(padded) -> dict[str, Any]:
     # its raw LinkedList, which has no tolist().
     uids = padded.pop("uid").tolist()
     return learning_signal(padded["rm_scores"], padded["advantages"], padded["response_mask"], uids)
+
+
+def _rollout_keys(batch) -> list[str]:
+    """Exclude verl's synthetic padding from rollout counts and reward statistics."""
+    return [key for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]
 
 
 @register_trainer(TRAINER_MODE)
@@ -390,8 +409,7 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
             raise RuntimeError("IsoExec trainer requires verl's native sync trainer mode")
         self._isoexec_version = 0
         self._isoexec_summary: dict[str, Any] = {}
-        data, actor = config.data, config.actor_rollout_ref.actor
-        self._isoexec_updates_per_step = (data.train_batch_size // actor.ppo_mini_batch_size) * actor.ppo_epochs
+        self._isoexec_updates_per_step = 0
         self._isoexec_updates_done = 0
 
     def _compute_old_log_prob(self, batch, metrics):
@@ -404,7 +422,7 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
         from verl import DataProto
 
         batch = PPOTrainerSync._compute_old_log_prob(self, batch, metrics)
-        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id,
+        data = tq.kv_batch_get(keys=_rollout_keys(batch), partition_id=batch.partition_id,
                                select_fields=["old_log_probs", "rollout_log_probs", "response_mask"])
         padded = DataProto(batch=data.to_padded_tensor()).batch
         agreement = sampled_logprob_agreement(padded["old_log_probs"], padded["rollout_log_probs"],
@@ -425,13 +443,25 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
         from verl import DataProto
 
         batch = PPOTrainerSync._compute_advantage(self, batch, metrics)
-        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id,
+        data = tq.kv_batch_get(keys=_rollout_keys(batch), partition_id=batch.partition_id,
                                select_fields=["uid", "response_mask", "rm_scores", "advantages"])
         signal = batch_learning_signal(DataProto(batch=data.to_padded_tensor()).batch)
         signal.pop("group_rewards")
         self._isoexec_record(f"w{self._isoexec_version}_learning_signal", signal)
         metrics["isoexec/groups_with_reward_spread"] = signal["groups_with_reward_spread"]
         return batch
+
+    def _update_actor(self, batch, metrics):
+        # verl pads the trajectories before dispatch. Count the actual global
+        # mini-batches, including padding, and sync weights once per trainer step.
+        actor = self.config.actor_rollout_ref.actor
+        size = actor.ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
+        batches, remainder = divmod(len(batch.keys), size)
+        if not batches or remainder:
+            raise Refusal(f"optimizer: expected complete mini-batches of {size} trajectories after "
+                          f"verl balancing, got {len(batch.keys)}")
+        self._isoexec_updates_per_step = batches * actor.ppo_epochs
+        return super()._update_actor(batch, metrics)
 
     def on_step_end(self):
         root = self._isoexec_root
@@ -440,6 +470,7 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
         last = self._isoexec_updates_done + self._isoexec_updates_per_step
         optimizer = verify_optimizer_steps(root, world, first, last)
         self._isoexec_updates_done = last
+        self._isoexec_updates_per_step = 0
         previous = self._isoexec_version
         PPOTrainerSync.on_step_end(self)  # native W_k sync
         self._isoexec_version = previous + 1

@@ -128,7 +128,8 @@ def test_full_rows_reach_verl_sampled_extraction_and_the_w0_w1_exchange(tmp_path
     from isoexec.integrations.verl._compat import verl_module
     from isoexec.integrations.verl.tests.test_verl_enable_flag_cpu import _compose
 
-    settings = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.total_training_steps=1")
+    settings = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.total_training_steps=1",
+                        "data.train_batch_size=4", "actor_rollout_ref.actor.ppo_mini_batch_size=4")
     config.apply(settings)
     monkeypatch.setenv(fd.ENV_VAR, str(tmp_path))
     monkeypatch.setenv(fd.FULL_ROWS_ENV, settings.ray_kwargs.ray_init.runtime_env.env_vars[fd.FULL_ROWS_ENV])

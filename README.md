@@ -86,15 +86,22 @@ grep 'step_complete' "$RUN_DIR/evidence/receipts/lifecycle.jsonl"
 ```
 
 The dry run prints `"dry_check": "PASS"`. Each training step compares full-vocabulary logprobs
-before the update and records a `step_complete` event after weight sync.
+before the actor updates and records a `step_complete` event after weight sync.
+
+`TRAIN_BATCH_SIZE` defaults to four prompts. `PPO_MINI_BATCH_SIZE` defaults to the training batch
+size. Set `PPO_MINI_BATCH_SIZE=2` in the example above for two optimizer updates per training step.
+verl pads batches when the prompt count does not divide evenly into mini-batches. The number of
+responses per mini-batch (`ppo_mini_batch_size * rollout.n`) must still divide evenly across the
+actor's data-parallel workers. Use a dataset large enough to fill a training batch.
 
 Leave `TRAINING_STEPS` unset or set it to `null` to let verl calculate the step count from the
 dataloader and `trainer.total_epochs`. The launcher selects `++isoexec.multi_step=true` for regular
 training. When invoking verl directly, `isoexec.enable=true` also selects this mode automatically
-when `trainer.total_training_steps` is unset or greater than one. Give the colocated workers a fresh
+when `trainer.total_training_steps` is unset or greater than one, or when the mini-batch size differs
+from the training batch size or `ppo_epochs` exceeds one. Give the colocated workers a fresh
 `ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR` for each run.
 
-For a one-update check, set `TRAINING_STEPS=1` before the dry run and launch. This selects
+For a one-update check, set `TRAINING_STEPS=1` and leave `PPO_MINI_BATCH_SIZE` unset. This selects
 `trainer.total_training_steps=1` and adds a second rollout and comparison after the update.
 Run the following command instead of checking `step_complete` and look for `"passed": true`.
 

@@ -58,14 +58,24 @@ def test_verl_receipt_requires_tracking_only_for_online_and_legacy_runs(tmp_path
     assert receipt["passed"] is False  # A launch without comparison evidence cannot pass.
 
 
-@pytest.mark.parametrize("steps, expected", [(None, None), ("null", None), ("1", 1), ("3", 3)])
-def test_verl_case_three_dry_run_uses_four_workers_without_engine_context_parallelism(tmp_path, steps, expected):
+@pytest.mark.parametrize("steps, expected, batch, mini", [
+    (None, None, 4, None), ("null", None, 4, None), ("1", 1, 4, None), ("3", 3, 4, None),
+    ("1", 1, 4, 2), ("1", 1, 3, 2), ("2", 2, 3, None),
+])
+def test_verl_case_three_dry_run_uses_four_workers_without_engine_context_parallelism(
+    tmp_path, steps, expected, batch, mini,
+):
     if importlib.util.find_spec("verl") is None:
         pytest.skip("needs the verl checkout examples/verl_mrv2/run_case.sh names")
     import verl
 
     env = dict(os.environ, CASE="3", MODEL_PATH="model", FIXTURE_DIR="data", RUN_DIR=str(tmp_path),
-               ATTEMPT_ID="test", VERL_ROOT=str(Path(verl.__file__).resolve().parents[1]), DRY_RUN="1")
+               ATTEMPT_ID="test", VERL_ROOT=str(Path(verl.__file__).resolve().parents[1]), DRY_RUN="1",
+               TRAIN_BATCH_SIZE=str(batch))
+    if mini is None:
+        env.pop("PPO_MINI_BATCH_SIZE", None)
+    else:
+        env["PPO_MINI_BATCH_SIZE"] = str(mini)
     if steps is None:
         env.pop("TRAINING_STEPS", None)
     else:
@@ -80,9 +90,22 @@ def test_verl_case_three_dry_run_uses_four_workers_without_engine_context_parall
         assert status["total_epochs"] == _compose("model_engine=megatron").trainer.total_epochs
     else:
         assert status["total_epochs"] == expected
-    assert status["trainer_mode"] == ("isoexec_sync" if expected == 1 else "isoexec_sync_multistep")
+    assert status["train_batch_size"] == batch
+    assert status["ppo_mini_batch_size"] == (mini or batch)
+    qualification = expected == 1 and (mini is None or mini == batch)
+    assert status["trainer_mode"] == ("isoexec_sync" if qualification else "isoexec_sync_multistep")
     assert status["rollout_workers_per_replica"] == 4 and status["replicas"] == 1
     assert status["rollout_tp"] == status["rollout_pp"] == 2
+
+
+def test_verl_case_two_dry_run_checks_expanded_mini_batch_against_actor_dp(tmp_path):
+    verl = pytest.importorskip("verl")
+    env = dict(os.environ, CASE="2", MODEL_PATH="model", FIXTURE_DIR="data", RUN_DIR=str(tmp_path),
+               ATTEMPT_ID="test", VERL_ROOT=str(Path(verl.__file__).resolve().parents[1]), DRY_RUN="1",
+               TRAINING_STEPS="1", TRAIN_BATCH_SIZE="4", PPO_MINI_BATCH_SIZE="3")
+    result = subprocess.run(["bash", VERL / "run_case.sh"], env=env, capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "ppo_mini_batch_size * rollout.n (3 * 5) to be divisible by actor DP (2)" in result.stdout
 
 
 def test_verl_case_three_receipt_checks_both_engine_layouts_and_current_sampler_log(tmp_path):
