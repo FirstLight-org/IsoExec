@@ -87,22 +87,19 @@ python examples/verl_mrv2/collect_receipt.py --run-dir "$RUN_DIR" --case "$CASE"
 The configuration check prints `"dry_check": "PASS"`. After training, check for `"passed": true` in
 `receipt.json`. This requires full-vocabulary comparisons before and after one optimizer update.
 
-## Supported Hardware
+## Supported Models and Hardware
 
-| Platform | Specification |
-| --- | --- |
-| NVIDIA | B200; H100/H200 |
+| Model | NVIDIA GPUs | Package | Checkpoints |
+| --- | --- | --- | --- |
+| DeepSeek V4.1 Flash (text) | B200 | `isoexec.models.deepseek_v4_1_flash` | `deepseek-ai/DeepSeek-V4.1-Flash` |
+| Qwen3.5 | H100, H200, B200 | `isoexec.models.qwen3_5` | `Qwen/Qwen3.5-0.8B`<br>`Qwen/Qwen3.5-9B` |
+| Qwen3.5 MoE | H100, H200, B200 | `isoexec.models.qwen3_5_moe` | `Qwen/Qwen3.5-35B-A3B-Base` |
+| Qwen2 MoE | H100, H200, B200 | `isoexec.models.qwen2_moe` | `Qwen/Qwen1.5-MoE-A2.7B` |
+| Qwen3 | H100, H200 | `isoexec.models.qwen3` | `Qwen/Qwen3-8B` |
+| Qwen3 MoE | H100, H200 | `isoexec.models.qwen3_moe` | `Qwen/Qwen3-30B-A3B` |
 
-## Supported Models
-
-| Model | Package | Checkpoints |
-| --- | --- | --- |
-| DeepSeek V4.1 Flash (B200) | `isoexec.models.deepseek_v4_1_flash` | `deepseek-ai/DeepSeek-V4.1-Flash` (text) |
-| Qwen3.5 | `isoexec.models.qwen3_5` | `Qwen/Qwen3.5-0.8B`, `Qwen/Qwen3.5-9B` |
-| Qwen3.5 MoE | `isoexec.models.qwen3_5_moe` | `Qwen/Qwen3.5-35B-A3B-Base` |
-| Qwen2 MoE | `isoexec.models.qwen2_moe` | `Qwen/Qwen1.5-MoE-A2.7B` |
-| Qwen3 | `isoexec.models.qwen3` | `Qwen/Qwen3-8B` (SM90) |
-| Qwen3 MoE | `isoexec.models.qwen3_moe` | `Qwen/Qwen3-30B-A3B` (SM90) |
+H100 and H200 use SM90 kernels. B200 uses SM100 kernels.
+See [STATUS.md](STATUS.md#native-qualification) for tested configurations and limits.
 
 ## Integrations
 
