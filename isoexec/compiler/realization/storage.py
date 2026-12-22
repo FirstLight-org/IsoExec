@@ -9,7 +9,8 @@ from torch import nn
 
 
 def allocate_tensors(module: nn.Module, *, device: torch.device,
-                     parameter_banks: Iterable[Sequence[nn.Parameter]] = ()) -> None:
+                     parameter_banks: Iterable[Sequence[nn.Parameter]] = (),
+                     preallocated: Iterable[nn.Parameter] = ()) -> None:
     """Allocate registered parameters and buffers using their current shapes.
 
     Registered names sharing one tensor still share one physical tensor. Dtype,
@@ -30,12 +31,16 @@ def allocate_tensors(module: nn.Module, *, device: torch.device,
         module: Module to allocate tensors.
         device: Device where the tensor is allocated.
         parameter_banks: Disjoint groups of named parameters to allocate as adjacent slices, in group order.
+        preallocated: Registered parameters already materialized on this device. Keep their storage and identity.
     """
     registered = set(module.parameters())
-    if any(not parameter.is_meta for parameter in registered):
+    keep = set(preallocated)
+    if any(p not in registered or p.is_meta or p.device != device for p in keep):
+        raise ValueError("Preallocated parameters must be registered on the target device")
+    if any(not parameter.is_meta for parameter in registered - keep):
         raise ValueError("Tensor allocation requires meta parameters")
 
-    allocated: dict[torch.Tensor, torch.Tensor] = {}
+    allocated: dict[torch.Tensor, torch.Tensor] = {p: p for p in keep}
     for bank in parameter_banks:
         if not bank:
             continue

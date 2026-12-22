@@ -380,6 +380,7 @@ def materialize_meta_experts(model, device) -> int:
             params = []
             for (owner, attr), old, slot in zip(owners, previous, slots):
                 param = torch.nn.Parameter(slot, requires_grad=old.requires_grad)
+                vars(param).update(vars(old))
                 owner._parameters[attr] = param
                 if not isinstance(owner._parameters, _ps.WatchedParamDict):
                     owner.__dict__['_parameters'] = _ps.WatchedParamDict(owner._parameters)
