@@ -1,0 +1,101 @@
+{
+  "status": "failed",
+  "host": "node-002",
+  "python": "3.12.13",
+  "source": {
+    "isoexec_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5",
+    "harness_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5"
+  },
+  "versions": {
+    "torch": "2.14.0+cu130",
+    "vllm": "0.33.0",
+    "megatron-core": "0.21.0+ed9c2c8c1",
+    "megatron-bridge": "0.8.0+7171584b",
+    "transformer-engine": "2.19.0",
+    "transformers": "5.22.0",
+    "flash-attn-3": null,
+    "isoexec": "0.1.0",
+    "numpy": "2.3.5",
+    "ray": "2.57.0"
+  },
+  "gpus": [
+    {
+      "index": "0",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "1",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "2",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "3",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "4",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "5",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "6",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "7",
+      "name": "NVIDIA B200"
+    }
+  ],
+  "stages": {
+    "init": {
+      "status": "ok",
+      "seconds": 7.430084466934204
+    },
+    "build": {
+      "status": "failed",
+      "error": "CpGatherError(\"context-parallel gather at cp=4: the adjoint's SUM is order-free only for two contributors (one commutative add per element); other degrees need a fixed-order reduction\")",
+      "seconds": 84.1502788066864
+    }
+  },
+  "case": "megatron-enabled-ep2-cp4",
+  "mode": "enabled",
+  "inputs": [
+    "/redacted/storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01"
+  ],
+  "case_definition": {
+    "parallel": {
+      "tp": 1,
+      "sp": false,
+      "ep": 2,
+      "cp": 4,
+      "pcp": 1,
+      "dcp": 1,
+      "pp": 1,
+      "dp": 1
+    },
+    "gpus": 4,
+    "nodes": 1
+  },
+  "groups": {
+    "tp": 0,
+    "pp": 0,
+    "dp": 0,
+    "cp": 2,
+    "ep": 0,
+    "sizes": {
+      "tp": 1,
+      "pp": 1,
+      "dp": 1,
+      "cp": 4,
+      "ep": 2
+    }
+  },
+  "failure_class": "runtime_error",
+  "error": "CpGatherError(\"context-parallel gather at cp=4: the adjoint's SUM is order-free only for two contributors (one commutative add per element); other degrees need a fixed-order reduction\")"
+}

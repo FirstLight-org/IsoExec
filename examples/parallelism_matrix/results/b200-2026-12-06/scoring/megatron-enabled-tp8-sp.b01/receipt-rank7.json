@@ -1,0 +1,363 @@
+{
+  "status": "ok",
+  "host": "node-002",
+  "python": "3.12.13",
+  "source": {
+    "isoexec_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5",
+    "harness_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5"
+  },
+  "versions": {
+    "torch": "2.14.0+cu130",
+    "vllm": "0.33.0",
+    "megatron-core": "0.21.0+ed9c2c8c1",
+    "megatron-bridge": "0.8.0+7171584b",
+    "transformer-engine": "2.19.0",
+    "transformers": "5.22.0",
+    "flash-attn-3": null,
+    "isoexec": "0.1.0",
+    "numpy": "2.3.5",
+    "ray": "2.57.0"
+  },
+  "gpus": [
+    {
+      "index": "0",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "1",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "2",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "3",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "4",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "5",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "6",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "7",
+      "name": "NVIDIA B200"
+    }
+  ],
+  "stages": {
+    "init": {
+      "status": "ok",
+      "seconds": 9.979127168655396
+    },
+    "build": {
+      "status": "ok",
+      "seconds": 142.41996049880981
+    },
+    "score:vllm-enabled-base.b01": {
+      "status": "ok",
+      "seconds": 9.086418628692627
+    }
+  },
+  "case": "megatron-enabled-tp8-sp",
+  "mode": "enabled",
+  "inputs": [
+    "/redacted/storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01"
+  ],
+  "case_definition": {
+    "parallel": {
+      "tp": 8,
+      "sp": true,
+      "ep": 1,
+      "cp": 1,
+      "pcp": 1,
+      "dcp": 1,
+      "pp": 1,
+      "dp": 1
+    },
+    "gpus": 8,
+    "nodes": 1
+  },
+  "groups": {
+    "tp": 7,
+    "pp": 0,
+    "dp": 0,
+    "cp": 0,
+    "ep": 0,
+    "sizes": {
+      "tp": 8,
+      "pp": 1,
+      "dp": 1,
+      "cp": 1,
+      "ep": 1
+    }
+  },
+  "installs": {
+    "native_norm_memo": "True",
+    "moe_matmul_invariance": "True",
+    "trainer_batch_invariant": "True",
+    "gemm_census": "'a41402359d75679c'",
+    "mm_segtree": "False",
+    "column_assembler": "False",
+    "attention_recipe": "{'package': 'attention.gqa_sm100', 'impl': 'sm100_gqa_segtree_v2_varlen', 'recipe': 'sm100_gqa_segtree_v2', 'forward': 'gqa_sm100 segment tree', 'seg_tokens': {128: 10240, 256: 10240}, 'target_batch': None, 'backward': {128: 'FA4-sm100-deterministic', 256: 'FA4-sm100-hd256-2cta'}, 'fa4_commit': '0bbb25a3a5ad3c58c029b3d287d6c9af56a5cad5', 'cute_dsl': 'nvidia-cutlass-dsl-libs-cu13==4.8.0', 'num_splits': 1, 'deterministic_backward_required': True, 'deterministic_algorithms': True, 'deterministic_warn_only': False}",
+    "deterministic_attention_backward": "True",
+    "pik": "True",
+    "autotune_lmem_guard": "True",
+    "arch_impls": "{'conv': 'gdn.conv_sm100', 'gdn': 'gdn.gdn_cpr_sm100', 'gqa': 'attention.gqa_sm100', 'logprobs': 'logprobs.logprobs_sm100', 'moe': 'moe.moe_sm100', 'norms': 'norms.norms_sm100', 'rope': 'attention.rope_sm100'}",
+    "gdn.conv_sm100": "True",
+    "cp_layout": "None"
+  },
+  "cuda_graph": {
+    "megatron": "none (MegatronModel refuses cuda_graph_impl != 'none')"
+  },
+  "results": [
+    {
+      "input": "/redacted/storage/psweep/results/b200-fl-r02/inference/vllm-enabled-base.b01",
+      "replicas": [
+        {
+          "rank": 0,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 0,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        },
+        {
+          "rank": 1,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 1,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        },
+        {
+          "rank": 2,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 2,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        },
+        {
+          "rank": 3,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 3,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        },
+        {
+          "rank": 4,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 4,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        },
+        {
+          "rank": 5,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 5,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        },
+        {
+          "rank": 6,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 6,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        },
+        {
+          "rank": 7,
+          "last_pp": true,
+          "dp": 0,
+          "cp": 0,
+          "tp": 7,
+          "info": {
+            "engagement": {
+              "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+              "cp_transport_calls": {
+                "kv_gather": 0,
+                "gdn_heads_a2a": 0
+              },
+              "cp_layout": null,
+              "ep_dispatch_calls": 0,
+              "ep_routes_sent": [],
+              "ep_routes_received": [],
+              "ep_rank": 0
+            },
+            "packed_len": 637,
+            "padded_len": 640,
+            "logit_width_per_rank": 31040,
+            "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+            "rows": 575
+          }
+        }
+      ],
+      "engagement": {
+        "model_type": "isoexec.runtimes.megatron.model.MegatronModel",
+        "cp_transport_calls": {
+          "kv_gather": 0,
+          "gdn_heads_a2a": 0
+        },
+        "cp_layout": null,
+        "ep_dispatch_calls": 0,
+        "ep_routes_sent": [],
+        "ep_routes_received": [],
+        "ep_rank": 0
+      },
+      "packed_len": 637,
+      "padded_len": 640,
+      "logit_width_per_rank": 31040,
+      "rows_sha256": "4c6de813fedbe69e4f5129ab8197f95b332b723af7f20b9569d64821174e876b",
+      "rows": 575
+    }
+  ],
+  "peak_torch_allocated": 9169335296,
+  "peak_gpu_memory_mib": {
+    "0": 11535,
+    "1": 11535,
+    "2": 11535,
+    "3": 11535,
+    "4": 11535,
+    "5": 11535,
+    "6": 11535,
+    "7": 11535
+  }
+}

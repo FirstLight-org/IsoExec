@@ -1,0 +1,131 @@
+{
+  "arm": "isoexec",
+  "checkpoint": {
+    "files": 130,
+    "manifest_sha256": "9bbbf0e1f0e71ff1a18dca2b51f1f85c35a05d9a764ca27d8e86aa684a98d892",
+    "rehashed": false,
+    "repo": "zai-org/GLM-5.3-Flash-BF16",
+    "revision": "f9fed3bbc82291073373d67452e9f25317ef7577",
+    "total_bytes": 642676400791,
+    "verified_against_hub": true
+  },
+  "code": {
+    "isoexec": {
+      "commit": "0a16e6202f98946d75807b408b38c934aa0734c6",
+      "dirty": [],
+      "module": "isoexec"
+    },
+    "skyrl": {
+      "commit": "b3f1dcfa1166a1a067dbd94a6b5ae967d053915a",
+      "dirty": [],
+      "module": "skyrl",
+      "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+    },
+    "skyrl_gym": {
+      "commit": "b3f1dcfa1166a1a067dbd94a6b5ae967d053915a",
+      "dirty": [],
+      "module": "skyrl_gym",
+      "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+    }
+  },
+  "data_sha256": {
+    "train.parquet": "5d9cf2a5d7af534851296c6a480fd2e2bb48c5fbe2481a147f656baf34132c80",
+    "validation.parquet": "4cf0d63db0c4a424f9e0b6dc2776cd06563537cf8ce0c8a02a0e8caf1122f0ca"
+  },
+  "deployment": {
+    "chunked_prefill": true,
+    "cuda_graphs": true,
+    "engine": {
+      "count": 3,
+      "dp": 1,
+      "ep": 8,
+      "per_node": 1,
+      "sequence_parallel": false,
+      "tp": 8
+    },
+    "gpus_per_node": 8,
+    "max_num_batched_tokens": 4096,
+    "max_num_seqs": 128,
+    "name": "glm53-flash-3x8-b200-bf16-gsm8k",
+    "nodes": 3,
+    "piecewise_graphs": true,
+    "prefix_caching": true,
+    "rendezvous_timeout_s": 300,
+    "shared": {
+      "latent_cache": "bf16",
+      "pooled_keys": "bf16",
+      "projection": "bf16_master",
+      "target_batch": 128
+    },
+    "trainer": {
+      "dp": 6,
+      "ep": 24,
+      "etp": 1,
+      "sequence_parallel": true,
+      "tp": 4
+    },
+    "trainer_max_tokens": 1728
+  },
+  "deployment_sha256": "f770257eb0117aff892552611fe6133c13da0d3e07dc5293756ee4220a656bf7",
+  "entry_sha256": "a555ab888add418b39ab9af1af960af781afb4b114209812322e42526660eade",
+  "ep_grad_sum": {
+    "ISOEXEC_RUN_RECEIPTS": "/redacted/storage/glm53/results/glm53-bf16-3x8-run02/isoexec/receipts"
+  },
+  "launcher_sha256": "00eab6f9683e3893d0423b39c5ff32c313014b9e59ede23bbdbbc4f2cf573996",
+  "model": "/redacted/storage/glm53/models/GLM-5.3-Flash-BF16",
+  "model_config_sha256": "33e63ec7fe607658be712bd6dd3c16c6549960d8e7f0483d34b939881b55f943",
+  "model_index_sha256": "e6007bd58fb7e07f9fe69544257ee2713f252ef5855bbf685b48c991d524ef0f",
+  "problems": [],
+  "profile": "bf16",
+  "runtime": {
+    "cudnn": 92400,
+    "driver": [
+      "580.126.09"
+    ],
+    "nccl": "2.30.7",
+    "nvcc": [
+      "Build cuda_13.0.r13.0/compiler.36424714_0"
+    ],
+    "packages": {
+      "flash-attn": "2.8.3.post1+cu.13.0.torch.2.14.fa4b28.skyrl1",
+      "flashinfer-cubin": "0.7.2.post1",
+      "flashinfer-python": "0.7.2.post1",
+      "huggingface-hub": "1.32.0",
+      "isoexec": "0.1.0",
+      "megatron-bridge": "0.8.0+7171584b",
+      "megatron-core": "0.21.0+ed9c2c8c1",
+      "numpy": "2.3.5",
+      "nvidia-cudnn-cu13": "9.24.0.43",
+      "nvidia-cutlass-dsl": "4.8.0",
+      "nvidia-nccl-cu13": "2.30.7",
+      "ray": "2.57.0",
+      "safetensors": "0.8.0",
+      "skyrl": "0.6.0.dev0",
+      "skyrl-gym": "0.4.0",
+      "torch": "2.14.0+cu130",
+      "transformer-engine": "2.19.0",
+      "transformer-engine-cu13": "2.19.0+cu.13.0",
+      "transformer_engine": "2.19.0",
+      "transformers": "5.22.0",
+      "triton": "3.8.0",
+      "vllm": "0.33.0",
+      "wandb": "0.30.0"
+    },
+    "python": "3.12.13",
+    "torch": "2.14.0+cu130",
+    "torch_cuda": "13.0",
+    "torch_git": "08187d9e0fba026dc8217405802ab5381dc88d90",
+    "vllm_cumem_allocator": {
+      "sha256": "92ad21a86537952bd9229c2ecd88ac66a5787f37ec60ddf8b26be3ff04205c32"
+    }
+  },
+  "settings": {
+    "max_generate_length": 1024,
+    "max_prompt_length": 512,
+    "max_tokens_per_microbatch": 1536,
+    "samples_per_prompt": 4,
+    "seed": 42,
+    "steps": 10,
+    "train_batch_size": 96
+  }
+}

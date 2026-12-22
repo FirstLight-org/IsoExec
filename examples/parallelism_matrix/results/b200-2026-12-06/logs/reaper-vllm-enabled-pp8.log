@@ -1,0 +1,2 @@
+kill vllm-enabled-pp8
+kill vllm-enabled-tp2-pp4

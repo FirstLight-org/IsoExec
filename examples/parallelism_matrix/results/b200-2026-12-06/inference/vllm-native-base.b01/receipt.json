@@ -1,0 +1,186 @@
+{
+  "status": "ok",
+  "host": "node-002",
+  "python": "3.12.13",
+  "source": {
+    "isoexec_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5",
+    "harness_sha": "7c01ff5cd0c391bb1ea946a4a72aee3ff6336ae5"
+  },
+  "versions": {
+    "torch": "2.14.0+cu130",
+    "vllm": "0.33.0",
+    "megatron-core": "0.21.0+ed9c2c8c1",
+    "megatron-bridge": "0.8.0+7171584b",
+    "transformer-engine": "2.19.0",
+    "transformers": "5.22.0",
+    "flash-attn-3": null,
+    "isoexec": "0.1.0",
+    "numpy": "2.3.5",
+    "ray": "2.57.0"
+  },
+  "gpus": [
+    {
+      "index": "0",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "1",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "2",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "3",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "4",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "5",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "6",
+      "name": "NVIDIA B200"
+    },
+    {
+      "index": "7",
+      "name": "NVIDIA B200"
+    }
+  ],
+  "stages": {
+    "engine_init": {
+      "status": "ok",
+      "seconds": 132.47965931892395
+    },
+    "generate": {
+      "status": "ok",
+      "seconds": 3.3887007236480713
+    },
+    "save": {
+      "status": "ok",
+      "seconds": 1.8045940399169922
+    }
+  },
+  "case": "vllm-native-base",
+  "mode": "native",
+  "dp_rank": 0,
+  "case_definition": {
+    "parallel": {
+      "tp": 1,
+      "sp": false,
+      "ep": 1,
+      "cp": 1,
+      "pcp": 1,
+      "dcp": 1,
+      "pp": 1,
+      "dp": 1
+    },
+    "gpus": 1,
+    "nodes": 1
+  },
+  "fixture_sha256": "7724a215e141a18ba5dae560d4ad7021495279005ae1c0767609de3c8f7911d9",
+  "engine_kwargs": {
+    "model": "/redacted/storage/psweep/models/Qwen3.5-35B-A3B-59d61f3ce65a6d9863b86d2e96597125219dc754",
+    "tokenizer": "/redacted/storage/psweep/models/Qwen3.5-35B-A3B-59d61f3ce65a6d9863b86d2e96597125219dc754",
+    "dtype": "bfloat16",
+    "seed": 0,
+    "max_model_len": 262144,
+    "max_num_seqs": 1,
+    "max_logprobs": -1,
+    "logprobs_mode": "raw_logprobs",
+    "enable_prefix_caching": false,
+    "enable_chunked_prefill": true,
+    "max_num_batched_tokens": 8192,
+    "mamba_ssm_cache_dtype": "float32",
+    "enforce_eager": false,
+    "compilation_config": {
+      "mode": 0,
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "cudagraph_capture_sizes": [
+        1
+      ]
+    },
+    "limit_mm_per_prompt": {
+      "image": 0,
+      "video": 0
+    },
+    "skip_tokenizer_init": false,
+    "tensor_parallel_size": 1,
+    "pipeline_parallel_size": 1,
+    "gpu_memory_utilization": 0.85,
+    "language_model_only": true
+  },
+  "pik_p2p": "default",
+  "allreduce_symm_mem": "default",
+  "resolved": {
+    "parallel": {
+      "tensor_parallel_size": 1,
+      "pipeline_parallel_size": 1,
+      "data_parallel_size": 1,
+      "data_parallel_rank": 0,
+      "enable_expert_parallel": false,
+      "prefill_context_parallel_size": 1,
+      "decode_context_parallel_size": 1,
+      "distributed_executor_backend": "uni",
+      "world_size": 1
+    },
+    "use_v2_model_runner": true,
+    "compilation": {
+      "mode": "0",
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "cudagraph_capture_sizes": [
+        1
+      ]
+    },
+    "model": {
+      "architectures": [
+        "Qwen3_5MoeForConditionalGeneration"
+      ],
+      "max_model_len": 262144,
+      "logprobs_mode": "raw_logprobs"
+    }
+  },
+  "workers": [
+    {
+      "host": "node-002",
+      "model_type": "vllm.model_executor.models.qwen3_5.Qwen3_5MoeForConditionalGeneration",
+      "cuda_graph_replays": 558,
+      "isoexec_modules": [],
+      "rank_env": {
+        "RANK": null,
+        "LOCAL_RANK": null,
+        "VLLM_DP_RANK": null,
+        "CUDA_VISIBLE_DEVICES": "7",
+        "VLLM_ALLREDUCE_USE_SYMM_MEM": null
+      }
+    }
+  ],
+  "cuda_graph": {
+    "mode": "FULL_DECODE_ONLY",
+    "replays_per_worker": [
+      558
+    ],
+    "replayed_on_every_worker": true
+  },
+  "rows_index": {
+    "positions": 558,
+    "shards": 3
+  },
+  "output_len": 558,
+  "stop_reason": "eos",
+  "peak_gpu_memory_mib": {
+    "0": 129845,
+    "1": 4,
+    "2": 4,
+    "3": 4,
+    "4": 4,
+    "5": 4,
+    "6": 4,
+    "7": 157757
+  }
+}

@@ -1,0 +1,214 @@
+{
+  "arm": "native",
+  "nodes": [
+    {
+      "checkpoint_verified": {
+        "problems": []
+      },
+      "gpus": [
+        {
+          "index": "0",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "1",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "2",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "3",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "4",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "5",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "6",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "7",
+          "name": "NVIDIA B200"
+        }
+      ],
+      "host": "node-001",
+      "sources": {
+        "isoexec": {
+          "commit": "a3aa88ec2b9bcb0affd576517284279d4e73b725",
+          "dirty": []
+        },
+        "skyrl": {
+          "commit": "235d5702aa7b9ada5c0cc3927f36b4de0f7114a5",
+          "dirty": [],
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      },
+      "venv_record": {
+        "problems": [],
+        "summary": {
+          "accepted": {
+            "pynvvideocodec-2.0.4.dist-info": [
+              "PyNvVideoCodec/PyNvVideoCodec_121.cpython-312-x86_64-linux-gnu.so",
+              "PyNvVideoCodec/PyNvVideoCodec_130.cpython-312-x86_64-linux-gnu.so"
+            ],
+            "torch_c_dlpack_ext-0.1.5.dist-info": [
+              "build_backend.py"
+            ]
+          },
+          "distributions": 358,
+          "files": 135669,
+          "missing": 0,
+          "modified": 0
+        }
+      }
+    },
+    {
+      "checkpoint_verified": {
+        "problems": []
+      },
+      "gpus": [
+        {
+          "index": "0",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "1",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "2",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "3",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "4",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "5",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "6",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "7",
+          "name": "NVIDIA B200"
+        }
+      ],
+      "host": "node-003",
+      "sources": {
+        "isoexec": {
+          "commit": "a3aa88ec2b9bcb0affd576517284279d4e73b725",
+          "dirty": []
+        },
+        "skyrl": {
+          "commit": "235d5702aa7b9ada5c0cc3927f36b4de0f7114a5",
+          "dirty": [],
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      },
+      "venv_record": {
+        "problems": [],
+        "summary": {
+          "accepted": {
+            "pynvvideocodec-2.0.4.dist-info": [
+              "PyNvVideoCodec/PyNvVideoCodec_121.cpython-312-x86_64-linux-gnu.so",
+              "PyNvVideoCodec/PyNvVideoCodec_130.cpython-312-x86_64-linux-gnu.so"
+            ],
+            "torch_c_dlpack_ext-0.1.5.dist-info": [
+              "build_backend.py"
+            ]
+          },
+          "distributions": 358,
+          "files": 135669,
+          "missing": 0,
+          "modified": 0
+        }
+      }
+    },
+    {
+      "checkpoint_verified": {
+        "problems": []
+      },
+      "gpus": [
+        {
+          "index": "0",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "1",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "2",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "3",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "4",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "5",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "6",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "7",
+          "name": "NVIDIA B200"
+        }
+      ],
+      "host": "node-002",
+      "sources": {
+        "isoexec": {
+          "commit": "a3aa88ec2b9bcb0affd576517284279d4e73b725",
+          "dirty": []
+        },
+        "skyrl": {
+          "commit": "235d5702aa7b9ada5c0cc3927f36b4de0f7114a5",
+          "dirty": [],
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      },
+      "venv_record": {
+        "problems": [],
+        "summary": {
+          "accepted": {
+            "pynvvideocodec-2.0.4.dist-info": [
+              "PyNvVideoCodec/PyNvVideoCodec_121.cpython-312-x86_64-linux-gnu.so",
+              "PyNvVideoCodec/PyNvVideoCodec_130.cpython-312-x86_64-linux-gnu.so"
+            ],
+            "torch_c_dlpack_ext-0.1.5.dist-info": [
+              "build_backend.py"
+            ]
+          },
+          "distributions": 358,
+          "files": 135669,
+          "missing": 0,
+          "modified": 0
+        }
+      }
+    }
+  ],
+  "problems": [],
+  "warnings": []
+}
