@@ -161,3 +161,19 @@ def test_sglang_init_registers_the_native_arch_before_real_server_args(monkeypat
     assert spec is not None and spec.uses_mamba_radix_cache and spec.support_mamba_cache_extra_buffer
     resolved = ServerArgs(**server_args)
     assert resolved.mamba_radix_cache_strategy == "extra_buffer" and not resolved.disable_radix_cache
+
+
+def test_native_example_enables_sglang_weight_update_session(tmp_path):
+    """Unpatched SGLang 0.5.23 rejects tensor updates outside a session."""
+    import os
+    import shlex
+    import subprocess
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[4] / "examples/slime/run_native.sh"
+    model_args = tmp_path / "model.sh"
+    model_args.write_text("MODEL_ARGS=()\n")
+    env = dict(os.environ, DRY_RUN="1", SLIME_ROOT=str(tmp_path), MODEL_ARGS_SCRIPT=str(model_args),
+               MODEL_PATH=str(tmp_path / "model"), TRAIN_FILE=str(tmp_path / "train.parquet"), RUN_DIR=str(tmp_path))
+    command = subprocess.check_output(["bash", str(script)], text=True, env=env)
+    assert "--update-weight-use-session" in shlex.split(command)

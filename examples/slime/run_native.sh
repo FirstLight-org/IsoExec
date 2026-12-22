@@ -11,6 +11,7 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$HERE/args.sh"
 
 NATIVE_ARGS=(
+  --update-weight-use-session   # SGLang 0.5.23 requires a session for the initial sync and every update
   --sglang-mamba-radix-cache-strategy extra_buffer   # the strategy the IsoExec engines run with
 )
 
