@@ -86,6 +86,64 @@ def test_compare_slices_reports_the_first_differing_bit():
     assert result.mismatched_rows == 2 and result.max_abs_diff == pytest.approx(0.5)
 
 
+def _compare_tp_worker(rank, root):
+    """Use actual TP collectives, with the model and Megatron placement supplied at the CPU boundary."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from isoexec.integrations.verl import engine
+
+    dist.init_process_group("gloo", init_method=(root / "rendezvous").as_uri(), world_size=2,
+                            rank=rank, timeout=timedelta(seconds=30))
+    try:
+        scores = torch.from_numpy(_rows(1, 128))
+        batch = {"input_ids": torch.nested.nested_tensor([torch.tensor([3, 5])], layout=torch.jagged),
+                 "loss_mask": torch.nested.nested_tensor([torch.tensor([1])], layout=torch.jagged),
+                 "rollout_log_probs": scores[:, 5:6]}
+        owner = SimpleNamespace(module=None, _isoexec_optimizer_steps=0)
+        compare = getattr(engine.IsoExecMegatronEngine, "_compare_full_rows")
+        with patch.multiple(engine.mpu, get_tensor_model_parallel_group=lambda: dist.group.WORLD,
+                            get_tensor_model_parallel_world_size=lambda: 2, get_tensor_model_parallel_rank=lambda: rank,
+                            get_data_parallel_rank=lambda: 0, get_pipeline_model_parallel_rank=lambda: 0):
+            for version, reason in enumerate((None, "full_distribution.bits", "finite", "exceeds")):
+                owner._isoexec_optimizer_steps = version
+                if rank == 0:
+                    rows = scores[:, :96] if reason == "exceeds" else scores
+                    fd.write_rows(root, version=version, prompt_ids=[3], response_ids=[5],
+                                  rows=rows.numpy(), request_id="a")
+                dist.barrier()
+                local = scores[:, rank * 64:(rank + 1) * 64].clone()
+                if rank == 1 and reason == "full_distribution.bits":
+                    local[0, 0] = torch.nextafter(local[0, 0], torch.tensor(0.0))
+                if rank == 1 and reason == "finite":
+                    local[0, 0] = float("nan")
+                with patch.object(engine, "_trainer_full_rows", return_value=local):
+                    if reason is None:
+                        compare(owner, local, torch.tensor([1]), batch, [2], 1.0)
+                    else:
+                        with pytest.raises(Refusal, match=f"TP rank 1: .*{reason}"):
+                            compare(owner, local, torch.tensor([1]), batch, [2], 1.0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.usefixtures("verl")
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="needs two CPU Gloo ranks")
+def test_tp_refuses_a_single_bad_slice_on_every_rank_and_records_the_mismatch(root):
+    from torch.multiprocessing.spawn import spawn
+
+    from isoexec.integrations.verl.trainer import verify_coverage
+
+    spawn(_compare_tp_worker, args=(root,), nprocs=2, join=True)
+    assert verify_coverage(root, 0) == {"samples": 1, "rows": 1, "vocab": [128]}
+    events = [json.loads(line) for line in (root / "receipts/compare-rank0001.jsonl").read_text().splitlines()]
+    mismatch, = [event for event in events if event["version"] == 1]
+    assert mismatch["first_token"] == 64 and mismatch["mismatch_count"] == 1
+
+
 @pytest.mark.usefixtures("verl")
 def test_select_response_slots_maps_packed_predictors_to_response_columns():
     from isoexec.integrations.verl.engine import SAMPLE_STRIDE, select_response_slots
@@ -113,6 +171,77 @@ def _compare_event(root, rank, key, version, columns, vocab_slice, engine_vocab=
         "event": "compare", "version": version, "key": key, "response_columns": columns,
         "vocab_slice": list(vocab_slice), "engine_vocab": engine_vocab, "first_bad_row": bad, "rank": rank,
     })
+
+
+@pytest.mark.usefixtures("verl")
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_w1_sync_resamples_and_rescores_without_another_update(root, monkeypatch, mismatch):
+    """Run verl's sync and streaming replay hooks with the actor RPCs replaced."""
+    from types import SimpleNamespace
+    from typing import Any
+
+    import ray
+    import transfer_queue as tq
+
+    from isoexec.integrations.verl import trainer
+
+    events = []
+    policy: Any = object.__new__(trainer.IsoExecPPOTrainerSync)
+    policy.config = SimpleNamespace(data=SimpleNamespace(train_batch_size=4),
+                                    actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(temperature=0.8)))
+    policy.timing_raw = {}
+    policy.global_steps = policy._isoexec_version = 0
+    policy._isoexec_summary = {}
+    policy._isoexec_expected_workers = lambda: 1
+    policy.checkpoint_manager = SimpleNamespace(update_weights=lambda step: events.append(f"sync{step}"),
+                                                sleep_replicas=lambda: events.append("sleep"))
+
+    def acknowledge(path, version, world):
+        events.append(f"ack{version}")
+        return {"parameter_sha256": {"worker": f"w{version}"}}
+
+    def sample(step, count, partition, prompts):
+        assert (step, count, partition, prompts) == (2, 4, "train", None)
+        events.append("sample")
+        ref = _publish(root, 1, [1, 2], [3, 4])
+        return SimpleNamespace(keys=[ref["key"]], partition_id=partition, extra_info={}), {}, 1
+
+    def balance(batch, metrics):
+        events.append("balance")
+        assert batch.extra_info["temperature"] == 0.8
+        return batch
+
+    def rescore(self, batch, metrics):
+        events.append("rescore")
+        _compare_event(root, 0, batch.keys[0], 1, [0, 1], (0, 16), bad=0 if mismatch else None)
+        return batch
+
+    def clear(keys, partition_id):
+        assert keys == [fd.sample_key([1, 2], [3, 4])] and partition_id == "train"
+        events.append("clear")
+
+    monkeypatch.setattr(ray, "get", lambda value: value)
+    monkeypatch.setattr(tq, "kv_clear", clear)
+    monkeypatch.setattr(trainer, "verify_acks", acknowledge)
+    monkeypatch.setattr(trainer.PPOTrainerSync, "_compute_old_log_prob", rescore)
+    policy.streaming_dataloader = SimpleNamespace(sample=SimpleNamespace(remote=sample))
+    policy._balance_batch = balance
+    policy._update_actor = lambda *a, **kw: pytest.fail("W1 must not update the actor")
+    policy.on_init_end()
+    policy._isoexec_record("w0_compare", {"rows": 3})
+    policy.global_steps = 1
+    fd.append_receipt(root, "optimizer-rank0000.jsonl", {"rank": 0, "step": 1, "changed": True, "grad_norm": 1.0})
+    if mismatch:
+        with pytest.raises(Refusal, match="recorded a mismatch"):
+            policy.on_step_end()
+        assert "complete" not in policy._isoexec_summary
+    else:
+        policy.on_step_end()
+        metrics = policy._isoexec_summary["complete"]["metrics"]
+        assert metrics["isoexec/optimizer_updates"] == 1 and metrics["isoexec/w1_rows_compared"] == 2
+        assert not (root / "rows/v1").exists()
+    assert policy.global_steps == 1
+    assert events == ["sync0", "ack0", "sync1", "ack1", "sample", "sleep", "balance", "rescore", "clear"]
 
 
 @pytest.mark.usefixtures("verl")

@@ -26,9 +26,7 @@ from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from isoexec.checks import Refusal
 
 from . import full_distribution as fd
-
-TRAINER_MODE = "isoexec_sync"
-MULTI_STEP_TRAINER_MODE = "isoexec_sync_multistep"
+from .config import MULTI_STEP_TRAINER_MODE, TRAINER_MODE
 
 
 def validate_trainer_config(config: Any) -> None:
@@ -106,13 +104,17 @@ def sampled_logprob_agreement(old_log_probs, rollout_log_probs, response_mask) -
     import torch
 
     mask = response_mask.to(torch.bool)
+    if not bool(mask.any()):
+        raise Refusal("sampled_logprobs: no response tokens to compare")
     trainer = old_log_probs.to(torch.float32)[mask].contiguous()
     engine = rollout_log_probs.to(torch.float32)[mask].contiguous()
     if trainer.shape != engine.shape:
         raise Refusal(f"sampled_logprobs.shape: trainer {tuple(trainer.shape)} engine {tuple(engine.shape)}")
+    if not bool(torch.isfinite(trainer).all()) or not bool(torch.isfinite(engine).all()):
+        raise Refusal("sampled_logprobs: non-finite trainer or rollout response logprob")
     differ = trainer.view(torch.int32) != engine.view(torch.int32)
     return {"tokens": int(mask.sum()), "samples": int(mask.shape[0]), "mismatched_tokens": int(differ.sum()),
-            "max_abs_diff": float((trainer - engine).abs().max()) if trainer.numel() else 0.0}
+            "max_abs_diff": float((trainer - engine).abs().max())}
 
 
 def _jsonl(path: Path) -> list[dict[str, Any]]:
@@ -259,6 +261,8 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
         from omegaconf import open_dict
 
         validate_trainer_config(config)
+        if not fd.full_rows_enabled():
+            raise Refusal(f"IsoExec qualification requires {fd.FULL_ROWS_ENV}=1 in the Ray job environment")
         # verl chose this class by name; its sync branches (replay buffer, dataloader refill, weight-sync
         # cadence) test trainer_mode == "sync". Present that mode so the native sync paths apply unchanged.
         with open_dict(config):
@@ -347,18 +351,22 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
         self._isoexec_record("complete", {"passed": True, "metrics": metrics})
 
     def _isoexec_w1_rollout(self, metrics: dict[str, Any]) -> None:
-        """Generate once with W1 and rescore it; no reward, advantage or update follows."""
+        """Generate once with W1 and rescore it without another training step."""
         import transfer_queue as tq
 
-        self._add_batch_to_generate()
-        batch, _ = self.replay_buffer.sample(
-            global_steps=self.global_steps, partition_id="train", batch_size=self.config.data.train_batch_size,
+        # The sync StreamingDataloader dispatches fresh prompts on demand. Its step k
+        # consumes weights k-1. Keep the trainer at its one completed optimizer step.
+        batch, _, _ = self._sample_replay(
+            global_steps=self.global_steps + 1, partition_id="train", batch_size=self.config.data.train_batch_size,
         )
-        batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-        self.checkpoint_manager.sleep_replicas()
-        batch = self._balance_batch(batch, metrics=metrics)
-        batch = self._compute_old_log_prob(batch, metrics)
-        tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+        try:
+            # The regular sample already closed the rollout profiler for this step.
+            self.checkpoint_manager.sleep_replicas()
+            batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
+            batch = self._balance_batch(batch, metrics=metrics)
+            self._compute_old_log_prob(batch, metrics)
+        finally:
+            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
 
 @register_trainer(MULTI_STEP_TRAINER_MODE)

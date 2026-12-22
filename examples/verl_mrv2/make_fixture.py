@@ -3,12 +3,12 @@
 The rows use verl's own GSM8K preprocessing (examples/data_preprocess/gsm8k.py): the question plus
 its step-by-step instruction as one user turn, rule reward with the extracted ground truth. The
 script tokenizes each chat-templated prompt with the exact model tokenizer and refuses a fixture
-whose prompts would be truncated at 512 tokens, are not all distinct in length, or would be
-replicated instead of split across two PCP ranks (vLLM 0.33 ``PCPManager.replicated_requests``
-with DCP=2). It writes ``gsm8k-4.parquet`` and ``fixture.json`` (row indices, token lengths, hashes).
+whose prompts would be truncated at 512 tokens or are not all distinct in length. All three
+cases use an engine without context parallelism. It writes ``gsm8k-4.parquet`` and
+``fixture.json`` (row indices, token lengths, hashes).
 
 Usage:
-    python examples/verl_mrv2/make_fixture.py --out DIR --tokenizer MODEL_DIR [--model MODEL_DIR ...]
+    python examples/verl_mrv2/make_fixture.py --out DIR --tokenizer MODEL_DIR [--tokenizer MODEL_DIR ...]
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ INSTRUCTION = 'Let\'s think step by step and output the final answer after "####
 DATASET, CONFIG, SPLIT = "openai/gsm8k", "main", "train"
 ROWS = (0, 1, 2, 3)
 MAX_PROMPT_LENGTH = 512
-PCP, DCP = 2, 2
 
 
 def extract_solution(answer: str) -> str:
@@ -31,13 +30,6 @@ def extract_solution(answer: str) -> str:
     if match is None:
         raise ValueError(f"GSM8K answer without a final '####' value: {answer[-80:]!r}")
     return match.group(0).split("#### ")[1].replace(",", "")
-
-
-def pcp_split(query_len: int, pcp: int = PCP, dcp: int = DCP) -> bool:
-    """True when vLLM splits this prefill across PCP ranks instead of replicating it."""
-    chunks = 2 * pcp
-    chunk = (query_len + chunks - 1) // chunks
-    return not (dcp > 1 and (chunks - 1) * chunk >= query_len)
 
 
 def rollout_prompt_ids(model_path: str, conversations: list[list[dict]]) -> list[list[int]]:
@@ -82,9 +74,7 @@ def main() -> None:
             raise SystemExit(f"{path}: a prompt has {max(lengths)} tokens > {MAX_PROMPT_LENGTH}")
         if len(set(lengths)) != len(lengths):
             raise SystemExit(f"{path}: prompt lengths {lengths} are not distinct")
-        if not all(pcp_split(length) for length in lengths):
-            raise SystemExit(f"{path}: some prompts would be replicated across PCP ranks: {lengths}")
-        tokenizers[path] = {"prompt_tokens": lengths, "pcp_split": [pcp_split(n) for n in lengths]}
+        tokenizers[path] = {"prompt_tokens": lengths}
     args.out.mkdir(parents=True, exist_ok=True)
     parquet = args.out / "gsm8k-4.parquet"
     pd.DataFrame.from_records(records).to_parquet(parquet, index=False)
@@ -93,7 +83,7 @@ def main() -> None:
         "dataset_fingerprint": getattr(dataset, "_fingerprint", None),
         "parquet": parquet.name, "parquet_sha256": hashlib.sha256(parquet.read_bytes()).hexdigest(),
         "content_sha256": hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest(),
-        "max_prompt_length": MAX_PROMPT_LENGTH, "pcp": PCP, "dcp": DCP, "tokenizers": tokenizers,
+        "max_prompt_length": MAX_PROMPT_LENGTH, "pcp": 1, "dcp": 1, "tokenizers": tokenizers,
     }
     (args.out / "fixture.json").write_text(json.dumps(receipt, indent=2, sort_keys=True))
     print(json.dumps(receipt, indent=2, sort_keys=True))

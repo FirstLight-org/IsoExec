@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# One verl GRPO qualification case: native verl sync trainer, IsoExec MegatronModel, vLLM Model Runner V2.
+# One verl GRPO qualification case by default. Set TRAINING_STEPS to a larger
+# integer for training or null to let verl derive the step count from the data.
 #
 # isoexec.enable=true selects IsoExec's engine, vLLM V2 server and trainer (isoexec.integrations.verl.config).
-# Lifecycle (enforced by isoexec.integrations.verl.trainer): W0 sync -> worker acks -> rollout ->
+# Qualification lifecycle (isoexec.integrations.verl.trainer): W0 sync -> worker acks -> rollout ->
 # Megatron rescoring compares every complete FP32 row -> one optimizer update -> W1 sync -> acks ->
 # W1 rollout -> rescoring compares every row -> stop. Negative controls are not run.
 #
@@ -14,9 +15,8 @@
 #   ATTEMPT_ID      unique attempt name (also the W&B experiment name)
 #   VERL_ROOT       https://github.com/FirstLight-org/verl/tree/main
 # With --wandb, export WANDB_API_KEY, WANDB_ENTITY and WANDB_PROJECT before launching.
-# vLLM shares each GPU with the resident Megatron trainer (actor + ref): the MoE cases leave ~27 GiB
-# free on an 80 GiB H100, so their engines take 0.25 (inference weights are ~8 GB per GPU for case 2
-# and ~14 GB for case 3; KV for 20 x 2048 tokens is small).
+# vLLM shares each GPU with the resident Megatron trainer (actor + ref). Case 2 left ~27 GiB
+# free on an 80 GiB H100. Both MoE cases reserve 0.25 for the engine.
 # In both MoE topologies the expert data-parallel size is 1, so each GPU holds the full FP32 Adam state
 # of its ~3.1B expert parameters (~43 GB with the dense share) on top of BF16 weights, FP32 gradients
 # and the reference model. Those cases therefore use Megatron's native optimizer CPU offload
@@ -28,12 +28,24 @@
 # temperature) scored 1.0% at T=1.0 and 3.0% at T=0.8; the estimated chance that a 4-prompt batch has at
 # least one mixed group is 0.19 (T=1.0, n=5), 0.47 (T=0.8, n=5) and 0.87 (T=0.8, n=16).
 # An all-equal batch has zero GRPO advantage, so the update would not change any weight.
+# Case 3 uses TP2 PP2 on four engine workers. Engine prefill/decode context parallelism is unsupported.
 # DRY_RUN=1 composes the config, expands isoexec.enable and runs IsoExec's validators (no Ray, no GPU).
 # Optional: RAY_OBJECT_STORE_BYTES, RAY_ENABLE_UV_RUN_RUNTIME_ENV, WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
 # (every other inherited RAY_* variable is dropped, see the private Ray instance below)
 set -euo pipefail
 
 : "${CASE:?}" "${MODEL_PATH:?}" "${FIXTURE_DIR:?}" "${RUN_DIR:?}" "${ATTEMPT_ID:?}"
+TRAINING_STEPS="${TRAINING_STEPS:-1}"
+# The four prompts fill one training batch. verl stops at either limit, so
+# the epoch budget must allow every requested step on this fixture.
+if [[ "$TRAINING_STEPS" == null ]]; then
+  epochs=1
+elif [[ "$TRAINING_STEPS" =~ ^[1-9][0-9]*$ ]]; then
+  epochs="$TRAINING_STEPS"
+else
+  echo "TRAINING_STEPS must be null or a positive integer" >&2
+  exit 2
+fi
 wandb=false
 logging=('trainer.logger=["console"]')
 if [[ $# == 1 && $1 == --wandb ]]; then
@@ -57,13 +69,13 @@ mkdir -p "$RUN_DIR/evidence" "$RUN_DIR/ray" "$RUN_DIR/logs"
 case "$CASE" in
   1) NGPU=1; MODEL_ID=Qwen/Qwen3.5-0.8B; GPU_MEM_DEFAULT=0.35; OPTIM_CPU_OFFLOAD=False; TEMPERATURE=1.0; ROLLOUT_N=5
      A_TP=1 A_PP=1 A_EP=1 A_SP=False
-     R_TP=1 R_DP=1 R_PP=1 R_EP=1 PCP=1 DCP=1 ;;
+     R_TP=1 R_DP=1 R_PP=1 R_EP=1 ;;
   2) NGPU=4; MODEL_ID=Qwen/Qwen1.5-MoE-A2.7B; GPU_MEM_DEFAULT=0.25; OPTIM_CPU_OFFLOAD=True; TEMPERATURE=1.0; ROLLOUT_N=5
      A_TP=2 A_PP=1 A_EP=4 A_SP=True
-     R_TP=2 R_DP=2 R_PP=1 R_EP=4 PCP=1 DCP=1 ;;
+     R_TP=2 R_DP=2 R_PP=1 R_EP=4 ;;
   3) NGPU=4; MODEL_ID=Qwen/Qwen1.5-MoE-A2.7B; GPU_MEM_DEFAULT=0.25; OPTIM_CPU_OFFLOAD=True; TEMPERATURE=0.8; ROLLOUT_N=16
      A_TP=2 A_PP=2 A_EP=2 A_SP=True
-     R_TP=1 R_DP=1 R_PP=2 R_EP=1 PCP=2 DCP=2 ;;
+     R_TP=2 R_DP=1 R_PP=2 R_EP=1 ;;
   *) echo "CASE must be 1, 2 or 3" >&2; exit 2 ;;
 esac
 
@@ -71,6 +83,7 @@ esac
 export CUDA_DEVICE_MAX_CONNECTIONS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$ISOEXEC_ROOT:$VERL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR="$RUN_DIR/evidence"
+export ISOEXEC_VERL_FULL_ROWS=1
 if [ "${DRY_RUN:-0}" != 1 ]; then
 flags=$(python "$HERE/env.py" --model "$MODEL_PATH")
 eval "$flags"   # IsoExec engine/trainer flags, V2 runner
@@ -96,12 +109,6 @@ RAY_INIT=(
 fi
 
 ENGINE_KWARGS=()
-if [ "$PCP" -gt 1 ] || [ "$DCP" -gt 1 ]; then
-  ENGINE_KWARGS+=(
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.prefill_context_parallel_size=$PCP
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.decode_context_parallel_size=$DCP
-  )
-fi
 if [ "$R_EP" -gt 1 ]; then
   # Recorded as vLLM's use_sequence_parallel_moe; IsoExec's own dispatch moves the experts' tokens.
   ENGINE_KWARGS+=(+actor_rollout_ref.rollout.engine_kwargs.vllm.all2all_backend=allgather_reducescatter)
@@ -154,13 +161,15 @@ python "${ENTRY[@]}" \
   actor_rollout_ref.rollout.prompt_length=512 actor_rollout_ref.rollout.response_length=1024 \
   actor_rollout_ref.rollout.gpu_memory_utilization="${GPU_MEMORY_UTILIZATION:-$GPU_MEM_DEFAULT}" \
   ${ENGINE_KWARGS[@]+"${ENGINE_KWARGS[@]}"} \
-  trainer.total_training_steps=1 trainer.total_epochs=1 trainer.test_freq=-1 trainer.save_freq=-1 trainer.critic_warmup=0 \
+  "trainer.total_training_steps=$TRAINING_STEPS" "trainer.total_epochs=$epochs" \
+  trainer.test_freq=-1 trainer.save_freq=-1 trainer.critic_warmup=0 \
+  trainer.val_before_train=False \
   trainer.n_gpus_per_node=$NGPU trainer.nnodes=1 \
   "${logging[@]}" trainer.experiment_name="$ATTEMPT_ID" \
   +isoexec_meta.case=$CASE +isoexec_meta.model="$MODEL_ID" +isoexec_meta.attempt="$ATTEMPT_ID" \
   +isoexec_meta.isoexec_sha="${ISOEXEC_SHA:-unset}" +isoexec_meta.verl_sha="${VERL_SHA:-unset}" \
   +isoexec_meta.trainer="tp$A_TP-pp$A_PP-ep$A_EP-etp1-cp1-sp$A_SP-optimcpu$OPTIM_CPU_OFFLOAD" \
-  +isoexec_meta.inference="tp$R_TP-dp$R_DP-pp$R_PP-ep$R_EP-pcp$PCP-dcp$DCP" \
+  +isoexec_meta.inference="tp$R_TP-dp$R_DP-pp$R_PP-ep$R_EP-pcp1-dcp1" \
   +isoexec_meta.sampling="t$TEMPERATURE-n$ROLLOUT_N" \
   2>&1 | tee "$RUN_DIR/logs/main_ppo.log"
 status=${PIPESTATUS[0]}

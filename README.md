@@ -87,6 +87,17 @@ python examples/verl_mrv2/collect_receipt.py --run-dir "$RUN_DIR" --case "$CASE"
 The configuration check prints `"dry_check": "PASS"`. After training, check for `"passed": true` in
 `receipt.json`. This requires full-vocabulary comparisons before and after one optimizer update.
 
+For regular verl training, leave `trainer.total_training_steps` unset to let verl derive the
+step count from the dataloader and `trainer.total_epochs`, or set a positive step count.
+Only an explicit `trainer.total_training_steps=1` selects the one-update comparison by default.
+`++isoexec.multi_step=true` also selects regular training for a one-step run. Use a fresh
+`ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR` shared by the colocated workers for each run.
+
+The example launcher keeps full-vocabulary comparisons enabled. It defaults to one update.
+Set `TRAINING_STEPS=3` or `TRAINING_STEPS=null` for regular training with the same fixture.
+For those runs, check the `step_complete` events in `evidence/receipts/lifecycle.jsonl`.
+`collect_receipt.py` checks the one-update example only.
+
 ## Supported Models and Hardware
 
 | Model | NVIDIA GPUs | Package | Checkpoints |

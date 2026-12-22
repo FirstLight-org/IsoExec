@@ -55,13 +55,46 @@ def test_multi_step_switch_keeps_validation_and_selects_the_multistep_trainer():
     iso_config.apply(config)
     assert config.trainer.v1.trainer_mode == iso_config.MULTI_STEP_TRAINER_MODE
     assert config.trainer.val_before_train is True
+    assert OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS") is None
 
 
-def test_default_switch_is_the_one_update_qualification():
+def test_explicit_single_step_selects_one_update_qualification():
     config = _base_config()
+    config.trainer.total_training_steps = 1
     iso_config.apply(config)
     assert config.trainer.v1.trainer_mode == iso_config.TRAINER_MODE
     assert config.trainer.val_before_train is False
+    assert config.ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS == "1"
+
+
+@pytest.mark.parametrize("steps", [None, 2, 50])
+def test_normal_training_preserves_the_step_budget_and_validation(steps):
+    config = _base_config()
+    config.trainer.total_training_steps = steps
+    config.trainer.total_epochs = 3
+    iso_config.apply(config)
+    assert config.trainer.v1.trainer_mode == iso_config.MULTI_STEP_TRAINER_MODE
+    assert config.trainer.total_training_steps == steps
+    assert config.trainer.total_epochs == 3
+    assert config.trainer.val_before_train is True
+    assert iso_config.apply(config) == []
+
+
+def test_explicit_mode_override_preserves_the_qualification_boundary():
+    config = _base_config(multi_step=True)
+    config.trainer.total_training_steps = 1
+    iso_config.apply(config)
+    assert config.trainer.v1.trainer_mode == iso_config.MULTI_STEP_TRAINER_MODE
+    with pytest.raises(ValueError, match="one-update qualification"):
+        iso_config.apply(_base_config(multi_step=False))
+
+
+@pytest.mark.parametrize("steps", [0, -1, True, 1.5])
+def test_invalid_step_budgets_are_refused(steps):
+    config = _base_config()
+    config.trainer.total_training_steps = steps
+    with pytest.raises(ValueError, match="total_training_steps"):
+        iso_config.apply(config)
 
 
 def _trainer_config(**overrides):
@@ -105,7 +138,32 @@ def test_sampled_agreement_counts_bit_patterns():
     from isoexec.integrations.verl.trainer import sampled_logprob_agreement
 
     trainer = torch.tensor([[0.0, -1.0, -2.5, -7.0]])
-    engine = torch.tensor([[-0.0, -1.0, -2.0, -9.0]])
+    engine = torch.tensor([[-0.0, -1.0, -2.0, float("nan")]])  # the last column is outside the response
     mask = torch.tensor([[1, 1, 1, 0]])
     agreement = sampled_logprob_agreement(trainer, engine, mask)
     assert agreement == {"tokens": 3, "samples": 1, "mismatched_tokens": 2, "max_abs_diff": 0.5}
+
+
+@pytest.mark.usefixtures("verl")
+@pytest.mark.parametrize("value", [float("nan"), float("-inf"), float("inf")])
+@pytest.mark.parametrize("side", ["trainer", "rollout", "both"])
+def test_sampled_agreement_refuses_nonfinite_values_even_with_identical_bits(value, side):
+    import torch
+
+    from isoexec.integrations.verl.trainer import sampled_logprob_agreement
+
+    trainer = torch.tensor([[value if side != "rollout" else -1.]])
+    rollout = torch.tensor([[value if side != "trainer" else -1.]])
+    with pytest.raises(Refusal, match="non-finite"):
+        sampled_logprob_agreement(trainer, rollout, torch.ones_like(trainer))
+
+
+@pytest.mark.usefixtures("verl")
+def test_sampled_agreement_refuses_empty_mask():
+    import torch
+
+    from isoexec.integrations.verl.trainer import sampled_logprob_agreement
+
+    scores = torch.zeros((2, 3))
+    with pytest.raises(Refusal, match="no response tokens"):
+        sampled_logprob_agreement(scores, scores, torch.zeros_like(scores))

@@ -23,15 +23,23 @@ def main(overrides: list[str]) -> None:
 
     from isoexec.integrations.verl import config as isoexec_config
     from isoexec.integrations.verl.engine import capture_bound, validate_engine_config
+    from isoexec.integrations.verl.full_distribution import FULL_ROWS_ENV, full_rows_enabled
     from isoexec.integrations.verl.rollout import expected_workers, validate_rollout_config
-    from isoexec.integrations.verl.trainer import validate_trainer_config
+    from isoexec.integrations.verl.trainer import validate_multistep_trainer_config, validate_trainer_config
+    from omegaconf import OmegaConf
 
     with hydra.initialize_config_dir(config_dir=str(Path(verl.__file__).parent / "trainer/config"), version_base=None):
         config = hydra.compose(config_name="ppo_trainer", overrides=overrides)
     if not config.isoexec.enable:
         raise SystemExit("dry check requires isoexec.enable=true")
     isoexec_config.apply(config)
-    validate_trainer_config(config)
+    rows = OmegaConf.select(config, f"ray_kwargs.ray_init.runtime_env.env_vars.{FULL_ROWS_ENV}")
+    if config.trainer.v1.trainer_mode == isoexec_config.MULTI_STEP_TRAINER_MODE:
+        validate_multistep_trainer_config(config)
+    else:
+        validate_trainer_config(config)
+        if rows != "1":
+            raise SystemExit(f"the qualification requires {FULL_ROWS_ENV}=1 for every Ray worker")
     rollout = omega_conf_to_dataclass(config.actor_rollout_ref.rollout)
     validate_rollout_config(rollout)
     engine = omega_conf_to_dataclass(config.actor_rollout_ref.actor).engine
@@ -46,6 +54,10 @@ def main(overrides: list[str]) -> None:
     print(json.dumps({"dry_check": "PASS", "trainer_mode": config.trainer.v1.trainer_mode,
                       "use_v1": config.trainer.use_v1, "rollout_workers_per_replica": per_replica,
                       "replicas": world // per_replica, "capture_bound": capture_bound(engine),
+                      "total_training_steps": config.trainer.total_training_steps, "total_epochs": config.trainer.total_epochs,
+                      "full_rows": full_rows_enabled() if rows is None else rows == "1",
+                      "rollout_tp": rollout.tensor_model_parallel_size,
+                      "rollout_pp": rollout.pipeline_model_parallel_size,
                       "logprobs_mode": rollout.logprobs_mode, "calculate_log_probs": rollout.calculate_log_probs,
                       "custom_server": [rollout.agent.custom_async_server.path, rollout.agent.custom_async_server.name]},
                      sort_keys=True))

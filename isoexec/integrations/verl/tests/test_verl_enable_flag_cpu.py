@@ -27,6 +27,19 @@ def _restore_exported_flags(monkeypatch):
         monkeypatch.setenv(key, os.environ.get(key, ""))
 
 
+@pytest.mark.parametrize("overrides, steps", [((), None), (("trainer.total_training_steps=3",), 3)])
+def test_training_accepts_verl_epoch_and_step_budgets(overrides, steps):
+    from isoexec.integrations.verl import config as ix
+    from isoexec.integrations.verl.trainer import validate_multistep_trainer_config
+
+    cfg = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.save_freq=-1",
+                   "data.train_batch_size=64", "actor_rollout_ref.actor.ppo_mini_batch_size=32", *overrides)
+    ix.apply(cfg)
+    assert cfg.trainer.total_training_steps == steps
+    assert cfg.trainer.v1.trainer_mode == ix.MULTI_STEP_TRAINER_MODE
+    validate_multistep_trainer_config(cfg)
+
+
 def test_flag_defaults_off_and_expands_every_component(monkeypatch):
     from omegaconf import OmegaConf
 
