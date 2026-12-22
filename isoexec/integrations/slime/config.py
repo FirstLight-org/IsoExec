@@ -71,8 +71,27 @@ def _refuse(args) -> list[str]:
         out.append("context_parallel_size>2: slime's zigzag slice binds the native zigzag CP form, qualified at cp=2 only")
     if args.context_parallel_size > 1 and args.allgather_cp:
         out.append("allgather_cp: the native trainer's CP layout is slime's zigzag slice, not the all-gather cut")
-    if args.context_parallel_size > 1 and (args.sequence_parallel or args.expert_model_parallel_size > 1):
-        out.append("CP with SP or EP: MegatronModel does not combine them")
+    if args.context_parallel_size == 2 and (args.sequence_parallel or args.expert_model_parallel_size > 1):
+        # SP splits each rank's padded zigzag rows across TP. Whole experts can span CP ranks
+        # because dispatch and combine operate on individual tokens. Keep these combinations at PP1.
+        tp, ep = args.tensor_model_parallel_size, args.expert_model_parallel_size
+        if args.pipeline_model_parallel_size != 1:
+            out.append("pipeline_model_parallel_size must be 1 for CP with SP or EP")
+        if args.sequence_parallel and tp <= 1:
+            out.append("sequence_parallel requires tensor_model_parallel_size > 1")
+        if ep > 1:
+            from isoexec.runtimes.parallel import expert_data_parallel_degree
+            from isoexec.schema import ShardError
+
+            if tp > 1 and not args.sequence_parallel:
+                out.append("sequence_parallel is required when both TP and EP exceed 1")
+            if args.expert_tensor_parallel_size != 1:
+                out.append("expert_tensor_parallel_size must be 1 for CP with EP")
+            else:
+                try:
+                    expert_data_parallel_degree(tp, args.data_parallel_size, ep, args.context_parallel_size)
+                except ShardError as error:
+                    out.append(str(error))
     if getattr(args, "sglang_cp_strategy", None) not in (None, "zigzag"):
         out.append("sglang_cp_strategy: the native engine's prefill CP gathers SGLang's zigzag split only")
     if getattr(args, "sglang_dp_size", 1) not in (None, 1):

@@ -51,6 +51,32 @@ def _print_install_receipt(installs) -> None:
           f"{json.dumps(receipt, sort_keys=True)}", flush=True)
 
 
+def _optimizer_builder(args):
+    """Use slime's Adam selection while preserving IsoExec's DDP and parameter group overrides."""
+    if not getattr(args, "use_stateless_adam", False):
+        return None
+    if args.optimizer != "adam":
+        raise ValueError("Stateless Adam requires --optimizer adam")
+    if not args.no_save_optim:
+        raise ValueError("Stateless Adam has no moment states to save; set --no-save-optim")
+
+    from megatron.core.optimizer import get_megatron_optimizer
+    from slime.backends.megatron_utils.model import (
+        _disable_distributed_optimizer_state_initialization,
+        _patch_megatron_adam,
+    )
+    from slime.backends.megatron_utils.stateless_adam import StatelessAdam
+
+    def build(**kwargs):
+        # The hybrid optimizer selects both Adam and CPUAdam during construction.
+        with _patch_megatron_adam(StatelessAdam), torch.no_grad():
+            optimizer = get_megatron_optimizer(**kwargs)
+        _disable_distributed_optimizer_state_initialization(optimizer)
+        return optimizer
+
+    return build
+
+
 def initialize_model_and_optimizer(args, role: str):
     """slime's ``initialize_model_and_optimizer`` contract with the native model as the only owner.
 
@@ -60,6 +86,7 @@ def initialize_model_and_optimizer(args, role: str):
     """
     if role != "actor":
         raise ValueError("the native slime trainer builds the actor only")
+    optimizer_builder = _optimizer_builder(args)
     from megatron.core.distributed import DistributedDataParallelConfig
     from megatron.core.optimizer import OptimizerConfig
     from megatron.core.process_groups_config import ProcessGroupCollection
@@ -114,7 +141,8 @@ def initialize_model_and_optimizer(args, role: str):
     # buffers need no second host copy at every sleep; slime's Megatron patch does the same for its own trainer.
     buffer_host_backup = not bool(getattr(args, "offload_train", False))
     ddp, optimizer = factory.wrap_ddp_and_optimizer(
-        model, ddp_config=ddp_config, optimizer_config=optimizer_config, ddp_buffer_host_backup=buffer_host_backup)
+        model, ddp_config=ddp_config, optimizer_config=optimizer_config, optimizer_builder=optimizer_builder,
+        ddp_buffer_host_backup=buffer_host_backup)
     scheduler = get_optimizer_param_scheduler(args, optimizer)
     ddp.role = role
     ddp.buffer_host_backup = buffer_host_backup
