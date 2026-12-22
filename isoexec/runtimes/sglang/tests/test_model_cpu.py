@@ -126,3 +126,38 @@ def test_pp_stage_updates_only_registered_parameters(pp_rank, model):
     assert torch.equal(model.get_parameter(f"body.{local}.weight"), full[0][1])
     if pp_rank == 1:
         assert torch.equal(model.head.weight, tensor)
+
+
+def test_static_state_snapshot_moves_packed_buffers_to_cpu(model):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from isoexec.runtimes.sglang.patches import _offload_static_state
+
+    with FakeTensorMode():
+        model.body.register_buffer("packed", torch.empty(64, 1024, 2048, dtype=torch.bfloat16, device="cuda"),
+                                   persistent=False)
+        state = _offload_static_state(lambda _: pytest.fail("unexpected default export"))(model)
+        snapshot = dict(state["buffers"])["body.packed"]
+        assert snapshot.device.type == "cpu"
+        assert snapshot.shape == model.body.packed.shape and snapshot.dtype == model.body.packed.dtype
+        assert model.body.packed.device.type == "cuda"
+
+
+def test_static_state_round_trip_keeps_weight_aliases(model):
+    from isoexec.runtimes.sglang.patches import _offload_static_state
+
+    original = torch.arange(16, dtype=torch.bfloat16)
+    model.body.register_buffer("packed", original.clone(), persistent=False)
+    model.body.weight = torch.nn.Parameter(model.body.packed.view(4, 4))
+    export = _offload_static_state(lambda other: other)
+    other = torch.nn.Linear(2, 2)
+    assert export(other) is other
+    state = export(model)
+    model.body.packed.zero_()
+    assert torch.equal(dict(state["buffers"])["body.packed"], original)
+    # SGLang restores by name into the live buffers at their captured addresses.
+    buffers = dict(model.named_buffers())
+    for name, saved in state["buffers"]:
+        buffers[name].copy_(saved)
+    assert model.body.weight.data_ptr() == model.body.packed.data_ptr()
+    assert torch.equal(model.body.weight.detach().flatten(), original)
