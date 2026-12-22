@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regular verl GRPO training by default. Leave TRAINING_STEPS unset or null to
-# derive the step count from the data and epochs. Use 1 for qualification.
+# derive the step count from the data and epochs. Use 1 with a full mini-batch for qualification.
 #
 # isoexec.enable=true selects IsoExec's engine, vLLM V2 server and trainer (isoexec.integrations.verl.config).
 # Qualification lifecycle (isoexec.integrations.verl.trainer): W0 sync -> worker acks -> rollout ->
@@ -30,19 +30,26 @@
 # An all-equal batch has zero GRPO advantage, so the update would not change any weight.
 # Case 3 uses TP2 PP2 on four engine workers. Engine prefill/decode context parallelism is unsupported.
 # DRY_RUN=1 composes the config, expands isoexec.enable and runs IsoExec's validators (no Ray, no GPU).
-# Optional: RAY_OBJECT_STORE_BYTES, RAY_ENABLE_UV_RUN_RUNTIME_ENV, RAY_USAGE_STATS_ENABLED,
+# Optional: TRAIN_BATCH_SIZE (default 4 prompts), PPO_MINI_BATCH_SIZE (defaults to TRAIN_BATCH_SIZE),
+# RAY_OBJECT_STORE_BYTES, RAY_ENABLE_UV_RUN_RUNTIME_ENV, RAY_USAGE_STATS_ENABLED,
 # WANDB_RUN_GROUP, ISOEXEC_SHA, VERL_SHA
 # (every other inherited RAY_* variable is dropped, see the private Ray instance below)
 set -euo pipefail
 
 : "${CASE:?}" "${MODEL_PATH:?}" "${FIXTURE_DIR:?}" "${RUN_DIR:?}" "${ATTEMPT_ID:?}"
+TRAIN_BATCH_SIZE="${TRAIN_BATCH_SIZE:-4}"
+PPO_MINI_BATCH_SIZE="${PPO_MINI_BATCH_SIZE:-$TRAIN_BATCH_SIZE}"
+if ! [[ "$TRAIN_BATCH_SIZE" =~ ^[1-9][0-9]*$ && "$PPO_MINI_BATCH_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "TRAIN_BATCH_SIZE and PPO_MINI_BATCH_SIZE must be positive integers" >&2
+  exit 2
+fi
 TRAINING=()
 if [[ "${TRAINING_STEPS:-null}" != null ]]; then
   if ! [[ "$TRAINING_STEPS" =~ ^[1-9][0-9]*$ ]]; then
     echo "TRAINING_STEPS must be null or a positive integer" >&2
     exit 2
   fi
-  # The four prompts fill one batch, and verl stops at either limit.
+  # Allow enough epochs even when the fixture fills only one batch per epoch.
   TRAINING+=("trainer.total_training_steps=$TRAINING_STEPS" "trainer.total_epochs=$TRAINING_STEPS")
 fi
 if [[ "${TRAINING_STEPS:-}" != 1 ]]; then
@@ -141,11 +148,11 @@ python "${ENTRY[@]}" \
   model_engine=megatron isoexec.enable=true \
   algorithm.adv_estimator=grpo algorithm.use_kl_in_reward=False \
   data.train_files="$FIXTURE_DIR/gsm8k-4.parquet" data.val_files="$FIXTURE_DIR/gsm8k-4.parquet" \
-  data.train_batch_size=4 data.max_prompt_length=512 data.max_response_length=1024 \
+  data.train_batch_size="$TRAIN_BATCH_SIZE" data.max_prompt_length=512 data.max_response_length=1024 \
   data.filter_overlong_prompts=False data.truncation=error data.shuffle=False data.seed=1 \
   actor_rollout_ref.model.path="$MODEL_PATH" \
   actor_rollout_ref.actor.optim.lr=1e-6 actor_rollout_ref.actor.ppo_epochs=1 \
-  actor_rollout_ref.actor.ppo_mini_batch_size=4 actor_rollout_ref.actor.use_dynamic_bsz=True \
+  actor_rollout_ref.actor.ppo_mini_batch_size="$PPO_MINI_BATCH_SIZE" actor_rollout_ref.actor.use_dynamic_bsz=True \
   actor_rollout_ref.actor.ppo_max_token_len_per_gpu=4096 \
   actor_rollout_ref.actor.use_kl_loss=True actor_rollout_ref.actor.kl_loss_coef=0.001 \
   actor_rollout_ref.actor.kl_loss_type=low_var_kl actor_rollout_ref.actor.entropy_coeff=0 \

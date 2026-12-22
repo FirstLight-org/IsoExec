@@ -51,7 +51,19 @@ def main(overrides: list[str]) -> None:
     per_replica = expected_workers(rollout)
     if world % per_replica:
         raise SystemExit(f"rollout replica size {per_replica} does not divide the trainer world {world}")
+    # verl pads the overall batch, but each actor mini-batch must split evenly across DP workers.
+    model_parallel = (engine.tensor_model_parallel_size * engine.pipeline_model_parallel_size
+                      * engine.context_parallel_size)
+    actor_dp, remainder = divmod(world, model_parallel)
+    if remainder or not actor_dp:
+        raise SystemExit(f"actor TP * PP * CP ({model_parallel}) must divide the trainer world ({world})")
+    mini = config.actor_rollout_ref.actor.ppo_mini_batch_size
+    if (mini * rollout.n) % actor_dp:
+        raise SystemExit(f"verl requires ppo_mini_batch_size * rollout.n ({mini} * {rollout.n}) "
+                         f"to be divisible by actor DP ({actor_dp})")
     print(json.dumps({"dry_check": "PASS", "trainer_mode": config.trainer.v1.trainer_mode,
+                      "train_batch_size": config.data.train_batch_size,
+                      "ppo_mini_batch_size": mini, "actor_dp": actor_dp,
                       "use_v1": config.trainer.use_v1, "rollout_workers_per_replica": per_replica,
                       "replicas": world // per_replica, "capture_bound": capture_bound(engine),
                       "total_training_steps": config.trainer.total_training_steps, "total_epochs": config.trainer.total_epochs,

@@ -31,6 +31,7 @@ def _restore_exported_flags(monkeypatch):
     ((), None),
     (("++isoexec.multi_step=true",), None),
     (("trainer.total_training_steps=3",), 3),
+    (("trainer.total_training_steps=1",), 1),
     (("trainer.total_training_steps=1", "++isoexec.multi_step=true"), 1),
 ])
 def test_training_accepts_verl_epoch_and_step_budgets(overrides, steps):
