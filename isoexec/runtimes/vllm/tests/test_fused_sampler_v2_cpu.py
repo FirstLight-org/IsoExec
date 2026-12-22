@@ -10,8 +10,6 @@ import torch
 
 pytest.importorskip("vllm")
 
-from vllm.v1.worker.gpu.sample.sampler import Sampler  # noqa: E402
-
 from isoexec.runtimes.vllm import vllm_patches as patches  # noqa: E402
 
 VOCAB = 64
@@ -32,7 +30,7 @@ def _sampler(*, temperature=(1.0, 1.0), num_logprobs=1, token_ids=0, **over):
     dims = None if num_logprobs is None and not token_ids else (num_logprobs or 0, token_ids)
     base = dict(
         sampling_states=states, logprobs_mode="raw_logprobs", num_speculative_tokens=1, trace_replay_state=None,
-        return_sampling_mask=False, needs_logits_processing=np.zeros(SLOTS, dtype=bool),
+        return_sampling_mask=False, use_fp64_gumbel=False, needs_logits_processing=np.zeros(SLOTS, dtype=bool),
         _isoexec_processed=np.zeros(SLOTS, dtype=bool), get_logprobs_dims=lambda idx: dims,
     )
     base.update(over)
@@ -78,6 +76,7 @@ def _set(sampler, path, value):
         (_sampler(num_speculative_tokens=3), "spec_decode"),
         (_sampler(trace_replay_state=object()), "trace_replay"),
         (_sampler(return_sampling_mask=True), "sampling_mask"),
+        (_sampler(use_fp64_gumbel=True), "fp64_gumbel"),
     ],
 )
 def test_unsupported_steps_fall_back(sampler, why):
@@ -98,6 +97,7 @@ def test_processors_layout_expanded_rows_and_overrides_fall_back():
 
 def test_watermark_sampler_is_an_override():
     from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
 
     assert patches._v2_sampler_override(Sampler, Sampler) is None
     assert patches._v2_sampler_override(type("Plain", (Sampler,), {}), Sampler) is None
@@ -137,6 +137,8 @@ class LogitBiasState:
 
 
 def test_a_min_tokens_mask_counts_only_until_its_length():
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
     add_request = patches._make_vllm_v2_add_request(Sampler.add_request)
     host = _add_request_host()
     host.logits_processors = [LogitBiasState(), _Proc("penalty")]
@@ -167,6 +169,8 @@ def test_a_min_tokens_mask_counts_only_until_its_length():
 
 
 def test_add_request_keeps_the_processor_part_apart_and_vllms_flag_whole():
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
     add_request = patches._make_vllm_v2_add_request(Sampler.add_request)
     host = _add_request_host()
     states_add = host.sampling_states.add_request
@@ -241,6 +245,8 @@ def test_call_without_a_provider_keeps_v2(monkeypatch):
 
 
 def test_disabled_by_flag_installs_nothing(monkeypatch):
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+
     before_call, before_add = Sampler.__call__, Sampler.add_request
     monkeypatch.setenv("ISOEXEC_FUSED_SAMPLER", "0")
     assert patches.patch_vllm_v2_fused_sampler() is False
@@ -307,6 +313,7 @@ def test_gumbel_warmup_is_the_launch_v2s_sampler_makes(monkeypatch, fp64):
     """Each launch ``Sampler._sample_random`` makes on a handed-back step (FP32 rows of the head's padded stride, or
     V2's contiguous FP32 copy) is one of the warmup's cases, argument for argument as Triton keys it."""
     from vllm.v1.worker.gpu.sample import gumbel
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
 
     vocab, padded = 1000, 1024           # strides in different Triton classes (1000 % 16 != 0)
     names = gumbel._gumbel_sample_kernel.arg_names

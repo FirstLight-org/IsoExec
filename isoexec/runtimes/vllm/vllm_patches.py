@@ -885,6 +885,9 @@ def _v2_fused_sampler_plan(sampler, logits, idx_mapping_np, supports, override=N
 
     if override is not None:
         return None, f"sampler_override:{override}"
+    if sampler.use_fp64_gumbel:
+        # The SM100 decode sampler draws FP32 Gumbel noise only.
+        return None, "fp64_gumbel"
     states = sampler.sampling_states
     dims = sampler.get_logprobs_dims(idx_mapping_np)
     refusal = _fused_step_refusal(
@@ -998,7 +1001,7 @@ def patch_vllm_v2_fused_sampler() -> bool:
     token keyed by (default CUDA generator seed, step offset, row, column), not V2's per-request
     (seed, position) Gumbel stream, and score it with the pinned rowinv recipe, the trainer's
     kernels. Steps with top-k/top-p, min_p, explicit
-    per-request seeds, speculative decoding, ``logprob_token_ids``, logprobs outside {0, 1}, a
+    per-request seeds, FP64 Gumbel noise, speculative decoding, ``logprob_token_ids``, logprobs outside {0, 1}, a
     non-raw logprobs mode, any logits processor, trace replay or sampling masks, and samplers that
     override token drawing (watermarking), keep V2's ``__call__``. ``ISOEXEC_FUSED_SAMPLER=0``
     keeps it for every step.

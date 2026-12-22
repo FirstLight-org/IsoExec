@@ -9,6 +9,7 @@ rank of a stage holds the same bytes, so one copy serves a node:
   state, identity); the other ranks of the host map it read-only. The segment is unlinked as soon as every
   co-located rank has mapped it (the mappings persist), so no name outlives the load;
 * checkpoint load: only the leader writes the buffers (the other ranks skip their names, ``skip_names``);
+  ``load_checkpoint`` requires every leader to have written its entire set before any can publish it;
 * ``finish`` (collective, after the load): the leader marks the segment ready; every rank checks the header
   (magic, ready, identity) and fails closed on a mismatch, then registers the segment with CUDA
   (``cudaHostRegister``, read-only where the device supports it) and gets device views of the same bytes
@@ -32,6 +33,7 @@ import os
 import socket
 import warnings
 import weakref
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -310,6 +312,38 @@ class NodeSharedHostBuffers:
         if self.leader and not self.ready:
             return set()
         return {names_of(module, name) for module, name, _ in self.taken}
+
+    def load_checkpoint(self, load: Callable[[set[str]], set[str]], names: Mapping[tuple[int, str], str],
+                        device: torch.device | str) -> set[str]:
+        """Load the stage and publish only after all ranks agree that every host copy is complete.
+
+        Non-leaders skip the shared tensors, so a missing key or a copy error on the leader would otherwise
+        be invisible to them. Exchange errors before writing READY or entering the registration collectives.
+        """
+        from isoexec.core import load_timers
+
+        if self.ready:
+            return load(set(names.values()))
+        error = None
+        loaded: set[str] = set()
+        try:
+            shared = self.skip_names(lambda module, name: names[id(module), name])
+            loaded = load(shared)
+            if self.leader:
+                missing = sorted(set(names.values()) - loaded)
+                if missing:
+                    raise ValueError(f"checkpoint is missing host buffers: {missing}")
+            else:
+                # The leader's writes become visible to this rank once finish succeeds.
+                loaded.update(shared)
+        except Exception as exc:
+            error = repr(exc)
+        errors = self._gather(error)
+        if any(errors):
+            raise RuntimeError("shared host buffers: " + "; ".join(e for e in errors if e))
+        with load_timers.phase("weights.host_finish"):
+            self.finish(device)
+        return loaded
 
     # ------------------------------------------------------------------------- after the load
     def finish(self, device) -> int:
