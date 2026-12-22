@@ -1,8 +1,10 @@
-"""Engine context parallelism (vLLM PCP/DCP) is refused for IsoExec models before any worker starts."""
+"""Driver checks for IsoExec engine context parallelism and Gumbel sampling."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -43,6 +45,17 @@ def test_register_native_refuses_engine_context_parallelism(key):
         register_native(None, {}, checkpoint="/nonexistent", engine_kwargs={key: 2})
 
 
+@pytest.mark.parametrize("key", ["use_fp64_gumbel", "use-fp64-gumbel"])
+def test_register_native_refuses_fp64_gumbel_before_checkpoint_access(key, monkeypatch):
+    from isoexec.compiler.source import ModelSource
+    from isoexec.runtimes.vllm.registration import register_native
+
+    monkeypatch.setenv("ISOEXEC_FUSED_SAMPLER", "0")
+    with pytest.raises(Refusal, match="use_fp64_gumbel=True"):
+        register_native(ModelSource("isoexec.models.qwen3"), {}, checkpoint="/nonexistent",
+                        engine_kwargs={key: True})
+
+
 def test_vllm_config_verification_refuses_native_architectures_only(monkeypatch):
     from vllm.config.model import ModelConfig
 
@@ -52,17 +65,20 @@ def test_vllm_config_verification_refuses_native_architectures_only(monkeypatch)
     seen = []
     native_verify = lambda self, parallel_config: seen.append(self.architectures[0])  # noqa: E731
     monkeypatch.setattr(ModelConfig, "verify_with_parallel_config", native_verify)
-    validation.install_context_parallel_refusal((NATIVE_ARCH, NATIVE_DENSE_ARCH))
-    validation.install_context_parallel_refusal((NATIVE_ARCH, NATIVE_DENSE_ARCH))  # idempotent
-    verify = ModelConfig.verify_with_parallel_config
+    validation.install_model_config_checks((NATIVE_ARCH, NATIVE_DENSE_ARCH))
+    validation.install_model_config_checks((NATIVE_ARCH, NATIVE_DENSE_ARCH))  # idempotent
+    # The original verifier above takes stand-ins for both vLLM config objects.
+    verify = cast(Callable[..., None], ModelConfig.verify_with_parallel_config)
     plain = SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1)
     for arch in (NATIVE_ARCH, NATIVE_DENSE_ARCH):
-        verify(SimpleNamespace(architectures=[arch]), plain)
+        verify(SimpleNamespace(architectures=[arch], use_fp64_gumbel=False), plain)
+        with pytest.raises(Refusal, match="use_fp64_gumbel=True"):
+            verify(SimpleNamespace(architectures=[arch], use_fp64_gumbel=True), plain)
         for parallel in (SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=1),
                          SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=2)):
             with pytest.raises(Refusal, match="use trainer CP with an engine without CP"):
                 verify(SimpleNamespace(architectures=[arch]), parallel)
     # Other models keep vLLM's own verification (which decides about their context parallelism).
-    verify(SimpleNamespace(architectures=["DeepseekV3ForCausalLM"]),
+    verify(SimpleNamespace(architectures=["DeepseekV3ForCausalLM"], use_fp64_gumbel=True),
            SimpleNamespace(prefill_context_parallel_size=2, decode_context_parallel_size=2))
     assert seen == [NATIVE_ARCH, NATIVE_DENSE_ARCH, "DeepseekV3ForCausalLM"]

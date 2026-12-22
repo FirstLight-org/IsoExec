@@ -111,3 +111,64 @@ def test_request_carries_verls_sample_key_as_the_engines_request_key(monkeypatch
     params = {"logprobs": 0}
     cls._preprocess_sampling_params(None, params)
     assert "extra_args" not in params
+
+
+def test_full_rows_reach_verl_sampled_extraction_and_the_w0_w1_exchange(tmp_path, monkeypatch):
+    """Use verl's generate, including its flat sampled-token reader, with the engine call replaced."""
+    import asyncio
+    from contextlib import nullcontext
+    from typing import Any
+    from unittest.mock import AsyncMock
+
+    import numpy as np
+    from omegaconf import OmegaConf
+
+    from isoexec.integrations.full_distribution import full_vocabulary_row
+    from isoexec.integrations.verl import config, full_distribution as fd, rollout
+    from isoexec.integrations.verl._compat import verl_module
+    from isoexec.integrations.verl.tests.test_verl_enable_flag_cpu import _compose
+
+    settings = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.total_training_steps=1")
+    config.apply(settings)
+    monkeypatch.setenv(fd.ENV_VAR, str(tmp_path))
+    monkeypatch.setenv(fd.FULL_ROWS_ENV, settings.ray_kwargs.ray_init.runtime_env.env_vars[fd.FULL_ROWS_ENV])
+    server: Any = object.__new__(rollout.IsoExecvLLMHttpServer)
+    server.config = OmegaConf.create(dict(max_model_len=128, prompt_length=64, response_length=64,
+                                          full_determinism=False, enable_rollout_routing_replay=False, mtp=None))
+    server.model_config = SimpleNamespace(processor=None, lora_rank=0, lora={})
+    server._disaggregation_role = None
+    server._park_until_admitted = AsyncMock(return_value=None)
+    server._dp_rank_for_session = lambda _: None
+    native = verl_module("vllm_async_server")
+    monkeypatch.setattr(native, "prefix_cache_salt", lambda *_: None)
+    monkeypatch.setattr(native.ray, "get_runtime_context", lambda: SimpleNamespace(get_actor_name=lambda: "test"))
+    monkeypatch.setattr(native.RLInsightLogger, "trace_state", lambda *a, **kw: nullcontext())
+
+    async def generate(self, prompt, sampling_params, **kwargs):
+        assert sampling_params.logprobs == -1
+        assert not sampling_params.flat_logprobs and not sampling_params.detokenize
+        rows = [full_vocabulary_row(np.array([1, 1, 0]), np.array([-0.4, -0.4, -1.1], dtype=np.float32))]
+        return SimpleNamespace(prompt_token_ids=[0], request_id=kwargs["request_id"],
+                               outputs=[SimpleNamespace(token_ids=[1], logprobs=rows, finish_reason="stop")])
+
+    monkeypatch.setattr(native.vLLMHttpServer, "_generate_admitted", generate)
+    for version in (0, 1):
+        server.global_steps = server._isoexec_ready_version = version
+        params = {"logprobs": settings.actor_rollout_ref.rollout.calculate_log_probs, "temperature": 1.0}
+        output = asyncio.run(server.generate([0], params, f"request{version}"))
+        assert output.extra_fields["isoexec_full_rows"]["version"] == version
+        rows = fd.read_rows(tmp_path, version=version, prompt_ids=[0], response_ids=[1])
+        assert output.log_probs == [float(rows[0, 1])]
+        np.testing.assert_array_equal(rows, np.array([[-1.1, -0.4]], dtype=np.float32))
+
+
+def test_validation_keeps_verls_flat_sampled_logprobs(tmp_path, monkeypatch):
+    from isoexec.integrations.verl import full_distribution as fd, rollout
+
+    monkeypatch.setenv(fd.ENV_VAR, str(tmp_path))
+    monkeypatch.setenv(fd.FULL_ROWS_ENV, "1")
+    (tmp_path / fd.SUSPEND_ROWS).touch()
+    params = {"logprobs": 0, "flat_logprobs": True}
+    server = object.__new__(rollout.IsoExecvLLMHttpServer)
+    server._preprocess_sampling_params(params)
+    assert params == {"logprobs": 0, "flat_logprobs": True}

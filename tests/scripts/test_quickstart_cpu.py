@@ -1,6 +1,7 @@
 """Exercise the one-GPU examples' tracking options without starting Ray or contacting W&B."""
 
 import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -55,3 +56,58 @@ def test_verl_receipt_requires_tracking_only_for_online_and_legacy_runs(tmp_path
     receipt = json.loads(out.read_text())
     assert ("wandb_run_url" in receipt["items"]) == terminal.get("wandb", True)
     assert receipt["passed"] is False  # A launch without comparison evidence cannot pass.
+
+
+@pytest.mark.parametrize("steps, expected", [(None, None), ("null", None), ("1", 1), ("3", 3)])
+def test_verl_case_three_dry_run_uses_four_workers_without_engine_context_parallelism(tmp_path, steps, expected):
+    if importlib.util.find_spec("verl") is None:
+        pytest.skip("needs the verl checkout examples/verl_mrv2/run_case.sh names")
+    import verl
+
+    env = dict(os.environ, CASE="3", MODEL_PATH="model", FIXTURE_DIR="data", RUN_DIR=str(tmp_path),
+               ATTEMPT_ID="test", VERL_ROOT=str(Path(verl.__file__).resolve().parents[1]), DRY_RUN="1")
+    if steps is None:
+        env.pop("TRAINING_STEPS", None)
+    else:
+        env["TRAINING_STEPS"] = steps
+    result = subprocess.run(["bash", VERL / "run_case.sh"], env=env, capture_output=True, text=True, check=True)
+    status = json.loads(result.stdout.splitlines()[-1])
+    assert status["dry_check"] == "PASS" and status["full_rows"]
+    assert status["total_training_steps"] == expected
+    if expected is None:
+        from isoexec.integrations.verl.tests.test_verl_enable_flag_cpu import _compose
+
+        assert status["total_epochs"] == _compose("model_engine=megatron").trainer.total_epochs
+    else:
+        assert status["total_epochs"] == expected
+    assert status["trainer_mode"] == ("isoexec_sync" if expected == 1 else "isoexec_sync_multistep")
+    assert status["rollout_workers_per_replica"] == 4 and status["replicas"] == 1
+    assert status["rollout_tp"] == status["rollout_pp"] == 2
+
+
+def test_verl_case_three_receipt_checks_both_engine_layouts_and_current_sampler_log(tmp_path):
+    for version in (0, 1):
+        directory = tmp_path / "evidence" / "acks" / f"v{version}"
+        directory.mkdir(parents=True)
+        for rank in range(4):
+            record = dict(pid=100 + rank, tp_rank=rank % 2, pp_rank=rank // 2, dp_rank=0,
+                          pcp_rank=0, dcp_rank=0, version=version)
+            (directory / f"rank{rank}.json").write_text(json.dumps(record))
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "main_ppo.log").write_text("\n".join(
+        f"[ISOEXEC-SAMPLER-LOGPROBS-V2] pid={pid} hook: calls=4 full_rows=0 token_rows=9 "
+        "rowinv_owned=4 incumbent=0 partial=0" for pid in (102, 103)))
+
+    def collect():
+        out = tmp_path / "receipt.json"
+        subprocess.run([sys.executable, VERL / "collect_receipt.py", "--case", "3", "--run-dir", tmp_path,
+                        "--out", out], check=True, capture_output=True)
+        return json.loads(out.read_text())["items"]
+
+    items = collect()
+    assert items["v2_full_row_producer"]["status"] == "pass"
+    assert items["w0_engine_tp2_pp2"]["status"] == items["w1_engine_tp2_pp2"]["status"] == "pass"
+    path = tmp_path / "evidence/acks/v0/rank1.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "tp_rank": 0, "pcp_rank": 1, "dcp_rank": 1}))
+    assert collect()["w0_engine_tp2_pp2"]["status"] == "fail"

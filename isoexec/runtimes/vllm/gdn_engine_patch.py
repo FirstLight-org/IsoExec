@@ -825,10 +825,6 @@ def _drive(runner, sched_out=None) -> None:
     from ...ops.gdn.shared.gdn_cpr_state import cpr_apc_enabled
 
     apc_on = cpr_apc_enabled()
-    if apc_on:
-        from .cpr_apc import track_requests
-
-        track_requests(sched_out)
     if not CPR_LAYERS or not CPR_LAYERS[0].lazy_resync:
         # The first prefill reaches the driver before the private GDN pools exist; remember the
         # slot names its forward will assign so the next chunk can rebind.
@@ -1020,10 +1016,16 @@ def _install_v2_driver() -> bool:
         # step, a step that only finishes or aborts requests). Releasing their rows here keeps the pool's
         # owners exactly the runner's live requests at every step.
         from ...ops.gdn import CPR_LAYERS
+        from ...ops.gdn.shared.gdn_cpr_state import cpr_apc_enabled
 
         ended = set(scheduler_output.finished_req_ids or ()) | set(scheduler_output.preempted_req_ids or ())
         for req_id in sorted(ended):
             release_request(req_id, CPR_LAYERS)
+        if cpr_apc_enabled():
+            from .cpr_apc import track_requests
+
+            # Handle the host token arrays in the same step, even when prepare_inputs will not run.
+            track_requests(scheduler_output)
         return orig_finish(self, scheduler_output, *args, **kw)
 
     setattr(V2Runner, "finish_requests", finish_requests)

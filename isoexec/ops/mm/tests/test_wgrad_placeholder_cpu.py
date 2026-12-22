@@ -8,6 +8,9 @@ adds only zeros.
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import torch
 
 from isoexec.ops.mm import wgrad
@@ -107,3 +110,35 @@ def test_zero_out_wgrad_adds_only_zeros():
     _FusedLinear.apply(x, w).backward(dy)
     assert torch.equal(w.main_grad, torch.zeros(6, 5).add_(dy.t() @ x))
     assert _placeholders_are_zero()
+
+
+def test_rearm_survives_accumulator_recreation():
+    """A standalone sink can outlive the graph that owned its AccumulateGrad."""
+    w, acc, g = _param(4, ddp_first=False)
+    assert wgrad.direct_sink(w) is not None
+    del acc
+    want = torch.zeros_like(w)
+    for _ in range(3):
+        x, dy = torch.randn(7, 5, generator=g), torch.randn(7, 6, generator=g)
+        _FusedLinear.apply(x, w).backward(dy)
+        want.add_(dy.t() @ x)
+        assert torch.equal(getattr(w, "main_grad"), want)
+        assert getattr(w, "grad_added_to_main_grad") is False
+        w.grad = None
+
+
+def test_teardown_releases_parameters_and_gradient_buckets():
+    def train(seed):
+        w, acc, g = _param(seed)
+        bucket = torch.zeros(60)
+        setattr(w, "main_grad", bucket[:30].view_as(w))
+        x, dy = torch.randn(7, 5, generator=g), torch.randn(7, 6, generator=g)
+        for _ in range(2):
+            _FusedLinear.apply(x, w).backward(dy)
+            assert w.grad is None and getattr(w, "grad_added_to_main_grad") is False
+        assert torch.equal(getattr(w, "main_grad"), 2 * (dy.t() @ x))
+        return weakref.ref(w), weakref.ref(bucket)
+
+    refs = [train(seed) for seed in range(3)]
+    gc.collect()
+    assert all(weight() is None and bucket() is None for weight, bucket in refs)

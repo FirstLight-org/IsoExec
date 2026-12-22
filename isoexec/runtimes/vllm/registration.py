@@ -107,8 +107,12 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
     from pathlib import Path
 
     import isoexec.nn
+    from isoexec.checks import Refusal
     from isoexec.compiler.weights import local_checkpoint_path
 
+    from .validation import engine_kwargs_context_parallel_refusal, validate_sampler_kwargs
+
+    validate_sampler_kwargs(engine_kwargs)
     if cudagraph_mode not in ("NONE", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
         raise ValueError(f"cudagraph_mode={cudagraph_mode!r}: expected NONE, FULL_DECODE_ONLY or FULL_AND_PIECEWISE")
     for name, value in engine_environment(cudagraph_mode).items():
@@ -116,10 +120,6 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
             raise ValueError(f"cudagraph_mode={cudagraph_mode!r} requires {name}={value}")
         # This process (an in-process ``LLM``) builds its config here; other launchers carry it.
         os.environ[name] = value
-    from isoexec.checks import Refusal
-
-    from .validation import engine_kwargs_context_parallel_refusal
-
     refusal = engine_kwargs_context_parallel_refusal(engine_kwargs)
     if refusal is not None:
         raise Refusal(refusal)
@@ -343,11 +343,10 @@ def register_plugin() -> None:
 
         lift_gdn_batch_invariance_veto()
 
-    # Engine-side context parallelism (vLLM PCP/DCP) is refused for the native architectures while vLLM
-    # builds its engine configuration; trainer CP with an engine without CP is the supported configuration.
-    from isoexec.runtimes.vllm.validation import install_context_parallel_refusal
+    # Check the resolved vLLM settings even if the launcher changed them after register_native.
+    from isoexec.runtimes.vllm.validation import install_model_config_checks
 
-    install_context_parallel_refusal((NATIVE_ARCH, NATIVE_DENSE_ARCH))
+    install_model_config_checks((NATIVE_ARCH, NATIVE_DENSE_ARCH))
 
     # CPR prefix caching: the engine core names the checkpoint index and the scheduler admits only hits
     # every worker holds a checkpoint for (inert unless the engine runs prefix caching under the CPR composition).

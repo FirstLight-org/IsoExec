@@ -6,9 +6,10 @@ IsoExec components together, so a run cannot be half IsoExec:
 - ``actor_rollout_ref.model.external_lib`` imports :mod:`isoexec.integrations.verl.register` in the
   task runner and every worker (IsoExec Megatron engine, ``isoexec_sync`` trainer);
 - ``rollout.agent.custom_async_server`` selects the IsoExec vLLM Model Runner V2 server;
-- ``trainer.v1.trainer_mode=isoexec_sync`` selects the one-update qualification lifecycle.
+- An explicit one-step run selects qualification. Other runs use the multi-step
+  trainer, including when verl derives the step count from the dataloader.
 
-It also sets the settings those components require (raw full-vocabulary logprobs, CUDA graphs on,
+It also sets the settings those components require (raw logprobs, CUDA graphs on,
 recomputed old log probs, no fused kernels). Chunked prefill and prefix caching keep the caller's
 values (verl's default: on) when the GDN composition resumes them exactly -- the native recurrent
 composition from vLLM's state blocks, CPR from its private pool -- and are forced off otherwise
@@ -35,7 +36,6 @@ MULTI_STEP_TRAINER_MODE = "isoexec_sync_multistep"
 REQUIRED: dict[str, Any] = {
     "actor_rollout_ref.rollout.agent.custom_async_server.path": SERVER_PATH,
     "actor_rollout_ref.rollout.agent.custom_async_server.name": SERVER_NAME,
-    "trainer.v1.trainer_mode": TRAINER_MODE,
     "trainer.use_v1": True,
     "actor_rollout_ref.rollout.name": "vllm",
     "actor_rollout_ref.rollout.calculate_log_probs": True,
@@ -46,7 +46,6 @@ REQUIRED: dict[str, Any] = {
     "actor_rollout_ref.model.use_remove_padding": True,
     "actor_rollout_ref.actor.megatron.use_mbridge": True,
     "actor_rollout_ref.ref.megatron.use_mbridge": True,
-    "trainer.val_before_train": False,
 }
 
 
@@ -156,16 +155,35 @@ def apply(config: Any) -> list[str]:
     """Write the IsoExec settings into ``config`` in place; return ``key: old -> new`` for each change."""
     from omegaconf import OmegaConf, open_dict
 
+    from isoexec.runtimes.vllm.validation import validate_sampler_kwargs
+
+    validate_sampler_kwargs(OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm"))
     if config.get("model_engine", "megatron") not in (None, "megatron") and "model_engine" in config:
         raise ValueError(f"isoexec.enable=true requires model_engine=megatron, got {config.model_engine!r}")
     changes = []
-    multi_step = bool(OmegaConf.select(config, "isoexec.multi_step", default=False))
+    steps = OmegaConf.select(config, "trainer.total_training_steps")
+    if steps is not None and (type(steps) is not int or steps < 1):
+        raise ValueError(f"trainer.total_training_steps must be null or a positive integer, got {steps!r}")
+    # The dataloader is not available here. Leave null intact for verl to resolve.
+    multi_step = OmegaConf.select(config, "isoexec.multi_step", default=steps != 1)
+    if type(multi_step) is not bool:
+        raise ValueError(f"isoexec.multi_step must be a boolean, got {multi_step!r}")
+    if not multi_step and steps != 1:
+        raise ValueError("isoexec.multi_step=false selects one-update qualification. "
+                         "Omit the override for epoch-based or multi-step training.")
     required = dict(REQUIRED)
     if multi_step:
         # N-step training (trainer.IsoExecPPOTrainerSyncMultiStep) compares every step's rollout and
         # allows validation, which publishes no rows.
         required["trainer.v1.trainer_mode"] = MULTI_STEP_TRAINER_MODE
-        del required["trainer.val_before_train"]
+    else:
+        # The single-update trainer requires complete rows at both W0 and W1. Set the
+        # job environment before Ray starts the trainer, rollout servers and workers.
+        from .full_distribution import FULL_ROWS_ENV
+
+        required["trainer.v1.trainer_mode"] = TRAINER_MODE
+        required["trainer.val_before_train"] = False
+        required[f"ray_kwargs.ray_init.runtime_env.env_vars.{FULL_ROWS_ENV}"] = "1"
     with open_dict(config):
         for key, value in required.items():
             old = OmegaConf.select(config, key, default=None)

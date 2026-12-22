@@ -743,20 +743,19 @@ class VllmModel(nn.Module):
         stage._parameters, stage._buffers = self.body._parameters, self.body._buffers
         stage._modules = {**self.body._modules, **({"head": self.head} if self.head is not None else {})}
         tp_group = self._tp_group
+
+        def load(shared: set[str]) -> set[str]:
+            return load_weights(stage, weights, source=self.source, hf_config=self.hf_config,
+                                tp_size=tp_group.size(), tp_rank=tp_group.rank(), side="engine",
+                                remote=self._remote_parameters | shared, aliases=self._parameter_aliases,
+                                etp_size=self._etp_size)
+
         host = getattr(self, "_host_buffers", None)
-        names = self.__dict__.get("_host_buffer_names", {})
-        shared = set() if host is None else host.skip_names(lambda module, name: names[id(module), name])
-        logical_names = load_weights(stage, weights, source=self.source, hf_config=self.hf_config,
-                                     tp_size=tp_group.size(), tp_rank=tp_group.rank(), side="engine",
-                                     remote=self._remote_parameters | shared, aliases=self._parameter_aliases,
-                                     etp_size=self._etp_size)
-        # Collective (every rank loads): the node's host buffer copy is published and mapped, then engine
-        # state derived from the loaded weights is prepared, before any forward.
+        logical_names = load(set()) if host is None else host.load_checkpoint(
+            load, self._host_buffer_names, torch.device("cuda", torch.cuda.current_device()))
+        # The shared host buffers are ready before deriving engine state.
         from isoexec.core import load_timers
 
-        if host is not None and not host.ready:
-            with load_timers.phase("weights.host_finish"):
-                host.finish(torch.device("cuda", torch.cuda.current_device()))
         with load_timers.phase("weights.finish_engine_load"):
             finish_engine_load(self.body, released=self.__dict__.get("_params_pool"))
         self._derived_check = None              # resolved again from the loaded, prepared components

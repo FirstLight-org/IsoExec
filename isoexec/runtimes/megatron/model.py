@@ -502,19 +502,14 @@ class MegatronModel(MegatronModule):
             Loaded logical names qualified by ``graph_module``.
         """
         tp = self.pg_collection.tp
-        # Node-shared host buffers: only the host's leader writes them; the others skip their names.
-        host = self._host_buffers
-        shared = set() if host is None else host.skip_names(lambda module, name: self._host_buffer_names[id(module), name])
-        logical_names = load_weights(self.graph_module, weights, source=self.source, hf_config=self.hf_config,
-                                     tp_size=tp.size(), tp_rank=tp.rank(), side="trainer",
-                                     remote=self._remote_parameters | shared, aliases=self._parameter_aliases,
-                                     etp_size=self._etp_size, etp_rank=self._etp_rank)
-        # Collective: the leader publishes the copy, every rank verifies, registers it in pieces and maps it.
-        if host is not None and not host.ready:
-            from isoexec.core import load_timers
 
-            with load_timers.phase("weights.host_finish"):
-                host.finish(torch.device("cuda", torch.cuda.current_device()))
-            # the names the leader loaded count as loaded on every rank (same bytes)
-            logical_names = set(logical_names) | shared
+        def load(shared: set[str]) -> set[str]:
+            return load_weights(self.graph_module, weights, source=self.source, hf_config=self.hf_config,
+                                tp_size=tp.size(), tp_rank=tp.rank(), side="trainer",
+                                remote=self._remote_parameters | shared, aliases=self._parameter_aliases,
+                                etp_size=self._etp_size, etp_rank=self._etp_rank)
+
+        host = self._host_buffers
+        logical_names = load(set()) if host is None else host.load_checkpoint(
+            load, self._host_buffer_names, torch.device("cuda", torch.cuda.current_device()))
         return {f"graph_module.{name}" for name in logical_names}

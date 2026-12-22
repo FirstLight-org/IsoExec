@@ -10,7 +10,7 @@ followed by the interleaving copy, for:
      columns at 256 rows, through ``gather_last_dim`` (which must take P2P) and ``gather_vocab``;
   2. at world >= 4, the half-size groups {0,1},{2,3}: two groups of one size in one process, whose pools
      are keyed by the group, so neither may read the other's peers;
-  3. CUDA-graph capture with a pool sized eagerly, then three replays on fresh operands;
+  3. CUDA-graph capture with a pool sized eagerly, replayed before and after eager pool growth;
   4. a capture whose pool would need a setup (a rendezvous cannot run inside a capture) declines on every
      rank and ``gather_vocab`` serves it through NCCL inside the same capture;
   5. with P2P disabled (``ISOEXEC_PIK_P2P=0``: ``p2p_available`` patched off, as the engine transport
@@ -132,7 +132,9 @@ def worker(rank: int, world: int, port: int, args) -> None:
 
     # 4. a capture that would need a pool setup declines everywhere; gather_vocab captures NCCL instead
     dog.enter("graph decline")
-    cap = AR._SYM_IN[(local.device, AR._group_key(dist.group.WORLD), torch.bfloat16)].cap
+    key = (local.device, AR._group_key(dist.group.WORLD), torch.bfloat16)
+    cap = AR._SYM_IN[key].cap
+    recorded_id = id(AR._SYM_IN[key])  # do not keep the allocation alive from the test
     big = torch.randn(1, cap + 1, device=dev, generator=g).to(torch.bfloat16)  # one element past the pool
     big_out = torch.empty(1, world * (cap + 1), dtype=torch.float32, device=dev)
     graph2 = torch.cuda.CUDAGraph()
@@ -142,6 +144,15 @@ def worker(rank: int, world: int, port: int, args) -> None:
     claim("capture needing a pool setup declines", not took)
     graph2.replay()
     check("graph decline -> NCCL", via_vocab, nccl_gather(big, dist.group.WORLD, torch.float32))
+
+    dog.enter("eager growth and replay")
+    claim("larger eager gather takes P2P", AR.gather_last_dim(big, dist.group.WORLD, big_out))
+    check("larger eager gather", big_out, nccl_gather(big, dist.group.WORLD, torch.float32))
+    assert id(AR._SYM_IN[key]) != recorded_id, "eager gather did not grow the pool"
+    assert any(id(pool) == recorded_id for pool in AR._CAPTURED_POOLS), "captured pool was released"
+    local.copy_(torch.randn(local.shape, device=dev, generator=g).to(torch.bfloat16))
+    graph.replay()
+    check("replay after pool growth", out, nccl_gather(local, dist.group.WORLD, torch.float32))
 
     # 5. P2P disabled: decline, NCCL serves, same bytes
     dog.enter("p2p off")

@@ -436,6 +436,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
             return
         tp = mpu.get_tensor_model_parallel_group()
         tp_size, tp_rank = mpu.get_tensor_model_parallel_world_size(), mpu.get_tensor_model_parallel_rank()
+        group = tp if tp_size > 1 else None
         width = int(packed_logits.shape[1])
         vocab_start, vocab_end = tp_rank * width, (tp_rank + 1) * width
         offsets = input_ids.offsets().tolist()
@@ -455,51 +456,56 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
             pairs = [(slot, column) for slot, column in pairs if mask[column]]
             if not pairs:
                 continue
-            rows = fd.read_rows(root, version=version, prompt_ids=prompt, response_ids=completion)
-            if rows.shape[1] < vocab_end:
-                raise Refusal(f"full_distribution: trainer vocabulary slice [{vocab_start}, {vocab_end}) exceeds "
-                              f"engine vocabulary {rows.shape[1]}")
-            slot_index = torch.tensor([slot for slot, _ in pairs], device=packed_logits.device)
             column_index = [column for _, column in pairs]
-            engine = torch.from_numpy(rows[column_index, vocab_start:vocab_end].copy())
-            if rollout is not None:
-                sampled = torch.from_numpy(rows[column_index, [completion[c] for c in column_index]].copy())
-                reported = rollout[index].detach().float().cpu()[column_index]
-                if not torch.equal(sampled.view(torch.int32), reported.contiguous().view(torch.int32)):
-                    raise Refusal(f"full_distribution: rollout sampled logprobs differ from their full rows "
-                                  f"for sample {fd.sample_key(prompt, completion)}")
-            selected_logits = packed_logits[slot_index].contiguous()
-            trainer = _trainer_full_rows(self.module, selected_logits, vocab_start, vocab_end,
-                                         tp if tp_size > 1 else None, temperature)
-            result = fd.compare_slices(trainer, engine, vocab_start=vocab_start)
-            if result.first_bad_row is None:
-                trainer_stats = fd.row_stats(trainer, group=tp if tp_size > 1 else None)
+            key = fd.sample_key(prompt, completion)
+            # Reading and slicing the engine rows must succeed everywhere before the
+            # trainer normalizes its logits across TP.
+            with fd.check_tp_slices(group, packed_logits.device):
+                rows = fd.read_rows(root, version=version, prompt_ids=prompt, response_ids=completion)
+                if rows.shape[1] < vocab_end:
+                    raise Refusal(f"full_distribution: trainer vocabulary slice [{vocab_start}, {vocab_end}) exceeds "
+                                  f"engine vocabulary {rows.shape[1]}")
+                slot_index = torch.tensor([slot for slot, _ in pairs], device=packed_logits.device)
+                engine = torch.from_numpy(rows[column_index, vocab_start:vocab_end].copy())
+                if rollout is not None:
+                    sampled = torch.from_numpy(rows[column_index, [completion[c] for c in column_index]].copy())
+                    reported = rollout[index].detach().float().cpu()[column_index]
+                    if not torch.equal(sampled.view(torch.int32), reported.contiguous().view(torch.int32)):
+                        raise Refusal(f"full_distribution: rollout sampled logprobs differ from their full rows "
+                                      f"for sample {key}")
+                selected_logits = packed_logits[slot_index].contiguous()
+
+            receipt = f"compare-rank{rank:04d}.jsonl"
+            with fd.check_tp_slices(group, packed_logits.device):
+                trainer = _trainer_full_rows(self.module, selected_logits, vocab_start, vocab_end, group, temperature)
+                result = fd.compare_slices(trainer, engine, vocab_start=vocab_start)
+                event = {
+                    "event": "compare", "version": version, "key": key,
+                    "response_columns": column_index, "vocab_slice": [vocab_start, vocab_end],
+                    "engine_vocab": int(rows.shape[1]), "rows": result.rows,
+                    "first_bad_row": result.first_bad_row, "first_token": result.first_token,
+                    "trainer_u32": result.trainer_u32, "engine_u32": result.engine_u32,
+                    "mismatch_count": result.mismatch_count, "mismatched_rows": result.mismatched_rows,
+                    "max_abs_diff": result.max_abs_diff,
+                    "rank": rank, "tp_rank": tp_rank, "tp_size": tp_size,
+                    "pp_rank": mpu.get_pipeline_model_parallel_rank(), "dp_rank": mpu.get_data_parallel_rank(),
+                }
+                if result.first_bad_row is not None:
+                    fd.append_receipt(root, receipt, {**event, "trainer_stats": None, "engine_stats": None})
+                    raise Refusal(
+                        f"full_distribution.bits: version={version} sample={key} "
+                        f"row={column_index[result.first_bad_row]} token={result.first_token} "
+                        f"trainer=0x{result.trainer_u32:08x} engine=0x{result.engine_u32:08x} "
+                        f"mismatch_count={result.mismatch_count} mismatched_rows={result.mismatched_rows}/{result.rows} "
+                        f"max_abs_diff={result.max_abs_diff:.3e}"
+                    )
+
+            trainer_stats = fd.row_stats(trainer, group=group)
+            with fd.check_tp_slices(group, packed_logits.device):
                 engine_stats = (fd.row_stats(torch.from_numpy(rows[column_index].copy()).to(trainer.device))
                                 if tp_rank == 0 else None)
-            else:
-                # Record the mismatch first; the validity statistics are irrelevant to a refused batch.
-                trainer_stats, engine_stats = None, None
-            fd.append_receipt(root, f"compare-rank{rank:04d}.jsonl", {
-                "event": "compare", "version": version, "key": fd.sample_key(prompt, completion),
-                "response_columns": column_index, "vocab_slice": [vocab_start, vocab_end],
-                "engine_vocab": int(rows.shape[1]), "rows": result.rows,
-                "first_bad_row": result.first_bad_row, "first_token": result.first_token,
-                "trainer_u32": result.trainer_u32, "engine_u32": result.engine_u32,
-                "mismatch_count": result.mismatch_count, "mismatched_rows": result.mismatched_rows,
-                "max_abs_diff": result.max_abs_diff,
-                "trainer_stats": None if trainer_stats is None else vars(trainer_stats),
-                "engine_stats": None if engine_stats is None else vars(engine_stats),
-                "rank": rank, "tp_rank": tp_rank, "tp_size": tp_size,
-                "pp_rank": mpu.get_pipeline_model_parallel_rank(), "dp_rank": mpu.get_data_parallel_rank(),
-            })
-            if result.first_bad_row is not None:
-                raise Refusal(
-                    f"full_distribution.bits: version={version} sample={fd.sample_key(prompt, completion)} "
-                    f"row={column_index[result.first_bad_row]} token={result.first_token} "
-                    f"trainer=0x{result.trainer_u32:08x} engine=0x{result.engine_u32:08x} "
-                    f"mismatch_count={result.mismatch_count} mismatched_rows={result.mismatched_rows}/{result.rows} "
-                    f"max_abs_diff={result.max_abs_diff:.3e}"
-                )
+                fd.append_receipt(root, receipt, {**event, "trainer_stats": vars(trainer_stats),
+                                                 "engine_stats": None if engine_stats is None else vars(engine_stats)})
 
 
 def select_response_slots(source: torch.Tensor, lengths: list[int], response_lengths: list[int]):

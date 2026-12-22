@@ -14,7 +14,8 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,13 +38,38 @@ class RowExchangeRefusal(Refusal):
     """A row file is missing, malformed, or disagrees with the sample that asked for it."""
 
 
-#: Full FP32 vocabulary rows per generated token (~1 MB each) are a debug qualification only. Off by
-#: default: production runs compare the sampled-token logprobs bitwise (trainer.verify_sampled_logprobs).
+#: Single-update qualification requires full FP32 vocabulary rows (~1 MB per generated token).
+#: Multi-step training compares sampled-token logprobs unless full rows are requested.
 FULL_ROWS_ENV = "ISOEXEC_VERL_FULL_ROWS"
 
 
 def full_rows_enabled() -> bool:
     return os.environ.get(FULL_ROWS_ENV, "0") == "1"
+
+
+@contextmanager
+def check_tp_slices(group: Any, device: torch.device) -> Iterator[None]:
+    """Refuse on every TP rank before the next collective if any local check failed.
+
+    Only the error path gathers the individual diagnostics. In particular, a rank
+    with a matching slice must not start row_stats while a peer is refusing.
+    """
+    if group is None:
+        yield
+        return
+    dist = torch.distributed
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    failed = torch.tensor(int(error is not None), dtype=torch.int32, device=device)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=group)
+    if failed.item():
+        details: list[str | None] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(details, None if error is None else f"{type(error).__name__}: {error}", group=group)
+        reasons = "; ".join(f"TP rank {i}: {detail}" for i, detail in enumerate(details) if detail is not None)
+        raise Refusal(f"full_distribution: {reasons}") from error
 
 
 #: While this file exists under the run root, the rollout server does not publish rows: the trainer
@@ -294,6 +320,7 @@ __all__ = [
     "RowExchangeRefusal",
     "RowStats",
     "append_receipt",
+    "check_tp_slices",
     "compare_slices",
     "read_rows",
     "row_stats",

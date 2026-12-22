@@ -138,6 +138,22 @@ def expected_workers(config: Any) -> int:
             * config.pipeline_model_parallel_size * rollout_context_parallel_size(config))
 
 
+class _FullVocabularyRows(list[FullVocabularyRow]):
+    """Keep the FP32 arrays and expose the sampled entries verl reads before postprocessing.
+
+    verl's extract_sampled_logprobs reads logprobs[start] for each start_indices entry.
+    Only the sampled values need that flat representation. Expanding the vocabulary
+    into FlatLogprobs would create Python objects for every column of every row.
+    """
+
+    def __init__(self, rows):
+        if not all(isinstance(row, FullVocabularyRow) for row in rows):
+            raise RuntimeError("IsoExec rollout: vLLM returned per-entry logprob containers, not complete rows")
+        super().__init__(rows)
+        self.start_indices = range(len(self))
+        self.logprobs = [row.sampled_logprob for row in self]
+
+
 class IsoExecvLLMHttpServer(vLLMHttpServer):
     """verl vLLM server serving an IsoExec model with full-row publication and version acks."""
 
@@ -208,7 +224,12 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
 
         # The sampled token's raw logprob only (compared bitwise by the trainer). The full-vocabulary debug
         # mode asks for every row, except during validation, which publishes none and may decode greedily.
-        sampling_params["logprobs"] = -1 if full_rows_enabled() and not rows_suspended(run_root()) else 0
+        if full_rows_enabled() and not rows_suspended(run_root()):
+            sampling_params["logprobs"] = -1
+            # vLLM's output processor keeps FullVocabularyRow arrays only for list output.
+            sampling_params["flat_logprobs"] = False
+        else:
+            sampling_params["logprobs"] = 0
         # verl names each sample stably (extra_args["verl_sample_key"], sent under deterministic batch order,
         # which isoexec.enable implies). Forward it as extra_args["isoexec_request_key"], for a sampler that
         # seeds each request by its key. No sampler here reads it yet, so it does not affect the sampled tokens.
@@ -219,6 +240,14 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
         await self._isoexec_require_acks()
         return await super().generate(prompt_ids, sampling_params, request_id, *args, **kwargs)
+
+    async def _generate_admitted(self, prompt, sampling_params, *args, **kwargs):
+        result = await super()._generate_admitted(prompt, sampling_params, *args, **kwargs)
+        if sampling_params.logprobs == -1 and result is not None and result.outputs:
+            completion = result.outputs[0]
+            if completion.logprobs is not None:
+                completion.logprobs = _FullVocabularyRows(completion.logprobs)
+        return result
 
     async def _isoexec_require_acks(self) -> None:
         version = self.global_steps

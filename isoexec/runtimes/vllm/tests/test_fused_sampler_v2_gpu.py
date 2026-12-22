@@ -49,7 +49,8 @@ def _v2_sampler_and_batch(temperature, k):
     )
     sampler = SimpleNamespace(
         sampling_states=states, logprobs_mode="raw_logprobs", num_speculative_tokens=1, trace_replay_state=None,
-        return_sampling_mask=False, compute_nans=True, needs_logits_processing=np.zeros(slots, dtype=bool),
+        return_sampling_mask=False, compute_nans=True, use_fp64_gumbel=False,
+        needs_logits_processing=np.zeros(slots, dtype=bool),
         _isoexec_processed=np.zeros(slots, dtype=bool),
         get_logprobs_dims=lambda idx: None if k is None else (k, 0),
         req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.ones(slots, dtype=torch.int32, device=dev))),
@@ -74,6 +75,31 @@ def _logits(dtype, seed):
 
 def _bits(t):
     return t.contiguous().view(torch.int32)
+
+
+def test_v2_fp64_gumbel_keeps_the_native_draw():
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    x = _logits(torch.float32, 3)
+    sampler, batch = _v2_sampler_and_batch(torch.ones(ROWS, device="cuda"), 0)
+    sampler.use_fp64_gumbel = True
+    states = sampler.sampling_states
+    seeds = torch.arange(len(states.seeds_set), device="cuda", dtype=torch.int64)
+    states.seeds = SimpleNamespace(gpu=seeds)
+    pos = torch.arange(ROWS, device="cuda", dtype=torch.int64)
+
+    def original(v2, logits, inputs):
+        # V2's native draw for a plain row with no top-k/top-p mask and unit temperature.
+        state = v2.sampling_states
+        return gumbel_sample(logits, inputs.expanded_idx_mapping, state.temperature.gpu, state.seeds.gpu, pos,
+                             apply_temperature=False, is_drafting=False, use_fp64=v2.use_fp64_gumbel)
+
+    wrapped = patches._make_vllm_v2_fused_sampler_call(original, SimpleNamespace, _fs, lambda: None)
+    expected = gumbel_sample(x, batch.expanded_idx_mapping, states.temperature.gpu, seeds, pos,
+                             apply_temperature=False, is_drafting=False, use_fp64=True)
+    result = wrapped(sampler, x, batch)
+    assert isinstance(result, torch.Tensor), "expected the native draw, got the fused sampler output"
+    assert torch.equal(result, expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

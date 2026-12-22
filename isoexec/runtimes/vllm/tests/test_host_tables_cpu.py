@@ -83,12 +83,18 @@ def test_one_copy_per_node_loaded_by_the_leader_and_mapped_read_only(shm, tmp_pa
         table, items = taken()
         shared = cls(items, checkpoint=str(ckpt), stage="pp0/1-tp2", read_only_register=True)
         assert [p for p in os.listdir(shm) if p.startswith(host_tables.PREFIX)] == []   # unlinked once mapped
+        names = {(id(module), name): f"t.{name}" for module, name, _ in items}
+
+        def load(skip):
+            if not skip:
+                table.weight.view(torch.uint8).copy_(torch.arange(table.weight.numel(), dtype=torch.int64)
+                                                     .remainder(251).to(torch.uint8).view(table.weight.shape))
+                table.scale.view(torch.uint8).fill_(127)
+            return set(names.values()) - skip
+
         skip = shared.skip_names(lambda module, name: f"t.{name}")
-        if shared.leader:
-            table.weight.view(torch.uint8).copy_(torch.arange(table.weight.numel(), dtype=torch.int64)
-                                                 .remainder(251).to(torch.uint8).view(table.weight.shape))
-            table.scale.view(torch.uint8).fill_(127)
-        shared.finish("cpu")
+        assert shared.load_checkpoint(load, names, "cpu") == {"t.weight", "t.scale"}
+        assert shared.load_checkpoint(load, names, "cpu") == set()  # reload skips the read-only copy
         assert table.weight.data_ptr() % 4096 == 0 and table.scale.data_ptr() % 4096 == 0
         return shared.leader, skip, bytes(table.weight.view(torch.uint8).flatten()[:300].tolist()), \
             int(table.scale.view(torch.uint8).sum()), shared.writable, shared.skip_names(lambda m, n: n)
@@ -101,6 +107,52 @@ def test_one_copy_per_node_loaded_by_the_leader_and_mapped_read_only(shm, tmp_pa
     assert w0 == w1 and w0[:3] == bytes([0, 1, 2]) and s0 == s1 == 127 * 6
     assert not wr0 and not wr1                                       # host pages read-only on every rank
     assert after0 == after1 == {"weight", "scale"}                   # a later load writes nothing
+
+
+@pytest.mark.parametrize("omit", ["weight", "scale", "both", "bad_shape"])
+def test_incomplete_engram_checkpoint_fails_on_every_rank_before_publish(shm, omit):
+    """A follower skips both buffers and must still learn that the only writer could not fill them."""
+    from isoexec.compiler.realization.storage import take_host_resident_buffers
+    from isoexec.compiler.realization.weights import load_weights
+    from isoexec.models.deepseek_v4_1_flash.holders import EngramTable
+    from isoexec.models.deepseek_v4_1_flash.tests.test_deepseek_v4_1_flash_cpu import SOURCE, raw
+
+    config = SOURCE.build_config(raw("config.json"))
+    prefix = "encoder.blocks.1.engram.embed"
+    copies = []
+
+    def rank_fn(rank, cls):
+        stage = nn.Module()
+        owner = stage
+        for part in prefix.split(".")[:-1]:
+            child = nn.Module()
+            owner.add_module(part, child)
+            owner = child
+        owner.add_module("embed", EngramTable(4, 32, "meta"))
+        items = take_host_resident_buffers(stage)
+        shared = cls(items, checkpoint=None, read_only_register=True)
+        copies.append(shared)
+        names = {(id(module), name): f"{prefix}.{name}" for module, name, _ in items}
+        weights = []
+        for _, name, meta in items:
+            if omit in (name, "both"):
+                continue
+            shape = (1, 32) if omit == "bad_shape" and name == "weight" else meta.shape
+            weights.append((f"layers.1.engram.embed.{name}", torch.zeros(shape, dtype=torch.uint8).view(meta.dtype)))
+
+        def load(skip):
+            return load_weights(stage, weights, source=SOURCE, hf_config=config, remote=skip)
+
+        shared.load_checkpoint(load, names, "cpu")
+
+    _, errors = run(2, rank_fn)
+    expected = "loaded shape" if omit == "bad_shape" else "checkpoint is missing host buffers"
+    assert all(isinstance(e, RuntimeError) and expected in str(e) for e in errors), errors
+    assert str(errors[0]) == str(errors[1])
+    failed = {"both": ("weight", "scale"), "bad_shape": ("weight",)}.get(omit, (omit,))
+    for name in failed:
+        assert f"{prefix}.{name}" in str(errors[0])
+    assert all(not copy.ready and host_tables.read_header(copy.array)[0] == host_tables.FILLING for copy in copies)
 
 
 def test_memfd_backing_shares_one_copy_and_leaves_no_file(shm, monkeypatch):

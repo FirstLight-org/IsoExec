@@ -85,6 +85,25 @@ def test_validate_config_resolves_the_run_and_hands_skyrl_the_actor_environment(
     assert all(isinstance(value, str) for value in extra.values()), "Ray refuses non-string environment values"
 
 
+@pytest.mark.parametrize("key", ["use_fp64_gumbel", "use-fp64-gumbel"])
+def test_fp64_gumbel_refused_only_for_isoexec(checkpoint, key):
+    from isoexec.checks import Refusal
+
+    cfg = real(checkpoint)
+    cfg.generator.inference_engine.engine_init_kwargs[key] = True
+    with pytest.raises(Refusal, match="use_fp64_gumbel=True"):
+        resolve(cfg)
+    cfg.isoexec = None
+    assert resolve(cfg) is None
+
+
+def test_fp64_gumbel_disabled_is_allowed(checkpoint):
+    cfg = real(checkpoint)
+    cfg.generator.inference_engine.engine_init_kwargs["use_fp64_gumbel"] = False
+    resolved(cfg)
+    assert cfg.generator.inference_engine.engine_init_kwargs["use_fp64_gumbel"] is False
+
+
 def test_defaults_resolve_to_model_runner_v2_graphs(checkpoint):
     cfg = real(checkpoint)
     result = resolved(cfg)

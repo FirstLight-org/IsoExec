@@ -34,6 +34,7 @@ def test_v2_finished_and_preempted_requests_release_their_private_gdn_rows(monke
     # V2 retires finished and preempted requests at the head of execute_model, also on steps that schedule
     # no tokens and never reach prepare_inputs (warmup cleanup); their rows must return to the pool there.
     import isoexec.ops.gdn as gdn
+    from isoexec.runtimes.vllm import cpr_apc
     from isoexec.runtimes.vllm import gdn_engine_patch as patch
 
     block_table = pytest.importorskip("vllm.v1.worker.gpu.block_table")
@@ -53,16 +54,29 @@ def test_v2_finished_and_preempted_requests_release_their_private_gdn_rows(monke
             self.released.append(slot)
 
     pools = [Pool(), Pool()]
+    monkeypatch.setenv("ISOEXEC_GDN_CPR_APC", "shm")
+    monkeypatch.setattr(cpr_apc, "REQUEST_TOKENS", {})
     monkeypatch.setattr(gdn, "CPR_LAYERS", pools)
     monkeypatch.setattr(patch, "_DRIVER_SLOT_BY_REQ", {"done": 7, "preempted": 8, "live": 9})
     assert patch._install_v2_driver()
 
+    start = SimpleNamespace(finished_req_ids=set(), preempted_req_ids=set(),
+                            scheduled_new_reqs=[SimpleNamespace(req_id=rid, prefill_token_ids=[1, 2])
+                                                for rid in patch._DRIVER_SLOT_BY_REQ])
+    runner_cls.finish_requests(object(), start)
+    assert set(cpr_apc.REQUEST_TOKENS) == {"done", "preempted", "live"}
     out = SimpleNamespace(finished_req_ids={"done", "never-prefilled"}, preempted_req_ids={"preempted"},
                           total_num_scheduled_tokens=0)
     runner_cls.finish_requests(object(), out)
-    assert seen == [out]
+    assert seen == [start, out]
     assert [p.released for p in pools] == [[7, 8], [7, 8]]
     assert patch._DRIVER_SLOT_BY_REQ == {"live": 9}
+    assert set(cpr_apc.REQUEST_TOKENS) == {"live"}
+    # A new request may reuse an id in the very step retiring the old one.
+    reuse = SimpleNamespace(finished_req_ids={"live"}, preempted_req_ids=set(),
+                            scheduled_new_reqs=[SimpleNamespace(req_id="live", prefill_token_ids=[3])])
+    runner_cls.finish_requests(object(), reuse)
+    assert cpr_apc.REQUEST_TOKENS["live"].tolist() == [3]
 
 
 def _hybrid_runner(first: int, last: int, rows: int = 2):

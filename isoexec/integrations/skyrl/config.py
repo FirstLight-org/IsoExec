@@ -80,8 +80,11 @@ def resolve(cfg):
     """
     if cfg.isoexec is None:
         return None
+    from isoexec.runtimes.vllm.validation import validate_sampler_kwargs
+
     validate_model_config(cfg.isoexec)
     trainer, engine = cfg.trainer, cfg.generator.inference_engine
+    validate_sampler_kwargs(engine.engine_init_kwargs)
     # Check dependency compatibility before workers start.
     rows = dependencies.check(host="skyrl")
     gap = dependencies.unverified(rows)

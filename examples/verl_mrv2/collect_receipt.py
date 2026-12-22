@@ -17,10 +17,10 @@ import re
 from pathlib import Path
 
 LOG_PATTERNS = {
-    "v2_logprob_hook": re.compile(r"\[ISOEXEC-SAMPLER-LOGPROBS-V2\] pid=(\d+) .*?calls=(\d+) full_rows=(\d+) rowinv_owned=(\d+) incumbent=(\d+)"),
+    "v2_logprob_hook": re.compile(r"\[ISOEXEC-SAMPLER-LOGPROBS-V2\] pid=(\d+) .*?calls=(\d+) full_rows=(\d+) "
+                                  r"(?:token_rows=(\d+) )?rowinv_owned=(\d+) incumbent=(\d+) partial=(\d+)"),
     "v2_cudagraph": re.compile(r"\[ISOEXEC-V2-CUDAGRAPH\] pid=(\d+) captures=(\d+) replays=(\d+)"),
     "ep_engine": re.compile(r"\[ISOEXEC-MOE-EP-ENGINE\] pid=(\d+) ep_rank=(\d+) ep=(\d+) .*?remote_routes=(\d+)"),
-    "cp_attention": re.compile(r"\[ISOEXEC-CP-ATTN\] pid=(\d+) pcp_rank=(\d+) dcp_rank=(\d+) stats=(\{[^}]*\})"),
     "v2_requests": re.compile(r"\[ISOEXEC-V2-REQUESTS\] pid=(\d+) dp_rank=(\d+) new_requests=(\d+)"),
     "wandb_url": re.compile(r"(https://wandb\.ai/[\w\-.]+/[\w\-.]+/runs/[\w]+)"),
 }
@@ -101,14 +101,18 @@ def main() -> None:
     graphs = _last_by_pid(found["v2_cudagraph"])
     missing_hooks = sorted(sampler_pids - set(hooks))
     missing_graphs = sorted(worker_pids - set(graphs))
+    # The SM90 token producer can serve every requested column of a complete row.
+    # W0/W1 coverage above establishes that every vocabulary column was compared.
+    served = {pid: {"full_rows": int(m[2]), "token_rows": int(m[3] or 0), "rowinv_owned": int(m[4]),
+                    "incumbent": int(m[5]), "partial": int(m[6])} for pid, m in hooks.items()}
     hook_ok = None if not complete_acks or missing_hooks or not sampler_pids else all(
-        int(hooks[pid][3]) > 0 and int(hooks[pid][4]) == 0 for pid in sampler_pids)
+        counts["rowinv_owned"] > 0 and counts["full_rows"] + counts["token_rows"] > 0
+        and counts["incumbent"] == counts["partial"] == 0 for counts in (served[pid] for pid in sampler_pids))
     graph_ok = None if not complete_acks or missing_graphs else all(
         int(graphs[pid][1]) > 0 and int(graphs[pid][2]) > 0 for pid in worker_pids)
     item("v2_full_row_producer", hook_ok, {
         "expected_pids": sorted(sampler_pids), "missing_pids": missing_hooks,
-        "observed": {pid: {"full_rows": int(m[2]), "rowinv_owned": int(m[3]), "incumbent": int(m[4])}
-                     for pid, m in hooks.items()}})
+        "observed": served})
     item("cuda_graph_capture_replay", graph_ok, {
         "expected_pids": sorted(worker_pids), "missing_pids": missing_graphs,
         "observed": {pid: {"captures": int(m[1]), "replays": int(m[2])} for pid, m in graphs.items()}})
@@ -123,12 +127,16 @@ def main() -> None:
         item("ep_remote_dispatch", None if not ep else all(int(m[3]) > 0 for m in ep.values()),
              {pid: {"ep_rank": int(m[1]), "remote_routes": int(m[3])} for pid, m in ep.items()})
     if args.case == 3:
-        cp = _last_by_pid(found["cp_attention"])
-        stats = {pid: {"pcp_rank": int(m[1]), "dcp_rank": int(m[2]), "stats": json.loads(m[3].replace("'", '"'))}
-                 for pid, m in cp.items()}
-        ok = None if not stats else (len({s["dcp_rank"] for s in stats.values()}) >= 2 and all(
-            s["stats"]["prefill_calls"] > 0 and s["stats"]["kv_rows_written"] > 0 for s in stats.values()))
-        item("pcp_dcp_attention", ok, stats)
+        # Require the actual TP2 PP2 engine coordinates at both syncs. Prior PCP/DCP
+        # attempts do not qualify for the current case.
+        for version in (0, 1):
+            directory = acks_dir.parent / f"v{version}"
+            records = [json.loads(path.read_text()) for path in sorted(directory.glob("*.json"))]
+            coords = [(entry.get("tp_rank"), entry.get("pp_rank")) for entry in records]
+            ok = (len(records) == 4 and set(coords) == {(0, 0), (0, 1), (1, 0), (1, 1)}
+                  and all(entry.get("version") == version and entry.get("dp_rank") == 0
+                          and entry.get("pcp_rank") == entry.get("dcp_rank") == 0 for entry in records))
+            item(f"w{version}_engine_tp2_pp2", ok if records else None, {"tp_pp_ranks": coords})
     # Older launches always enabled W&B. Keep their original evidence requirement.
     if terminal.get("wandb", True):
         item("wandb_run_url", True if found["wandb_url"] else None, {"count": len(set(found["wandb_url"]))})
