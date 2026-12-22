@@ -6,7 +6,7 @@
 # the engines' before the optimizer steps; receipts are written to $RUN_DIR/receipts.
 #
 # Required environment:
-#   SLIME_ROOT    checkout of https://github.com/FirstLight-org/slime/tree/isoexec-integration
+#   SLIME_ROOT    checkout of https://github.com/FirstLight-org/slime/tree/main
 #   MODEL_PATH    local Hugging Face snapshot directory of the checkpoint
 #   TRAIN_FILE    training data with messages and label columns
 #   RUN_DIR       directory for this run's receipts and log

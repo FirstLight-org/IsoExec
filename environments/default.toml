@@ -30,12 +30,12 @@ compute_capabilities = ["9.0", "10.0"]
 # Setup fetches this commit by SHA and installs only the third-party packages of its uv.lock
 # (uv sync --no-install-local). SkyRL's own packages (skyrl, skyrl-gym) come from the SkyRL
 # checkout the user runs, installed with --no-deps into the managed venv after setup; that
-# checkout needs SkyRL's isoexec config field and must carry this same uv.lock. SkyRL main at
-# 9cbb1bc0 (2026-11-20, #2784); its uv.lock is main's from 387bce8d (#2779): vLLM 0.33.0, torch
-# 2.14.0, megatron-core 0.21.0+ed9c2c8c1, Megatron-Bridge 0.8.0+7171584b.
-repository = "https://github.com/skyrl-project/SkyRL.git"
+# checkout needs SkyRL's isoexec config field and must carry this same uv.lock.
+# The FirstLight-org/SkyRL lock pins vLLM 0.33.0, torch 2.14.0, megatron-core
+# 0.21.0+ed9c2c8c1 and Megatron-Bridge 0.8.0+7171584b.
+repository = "https://github.com/FirstLight-org/SkyRL.git"
 branch = "main"
-revision = "9cbb1bc09f27746207e1b9278d0b032629665b20"
+revision = "37e3f4a8876014f04e821419986288d9931c3372"
 lock_sha256 = "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
 # tinker: SkyRL's Tinker API server (examples/run_tinker_tiny.py).
 extras = ["megatron", "tinker"]

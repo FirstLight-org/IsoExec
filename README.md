@@ -142,11 +142,11 @@ for bit on each token position.
   (`isoexec.integrations.verl`). `examples/verl_mrv2/run_case.sh` is the launcher for the
   qualification cases.
 - **[SkyRL](#skyrl-example).** IsoExec runs inside SkyRL through SkyRL's `isoexec` config field, as below.
-- **[slime](examples/slime/README.md).** `python -m isoexec.integrations.slime.train` runs
-  [slime](https://github.com/FirstLight-org/slime/tree/isoexec-integration)'s own training loop with IsoExec's
-  Megatron trainer model and its SGLang engine model (`isoexec.runtimes.sglang`, SGLang 0.5.23). It needs the
-  hooks of slime's `isoexec-integration` branch. `examples/slime/run_isoexec.sh` is the launcher; this
-  integration has not been run on a GPU at this revision (see [STATUS.md](STATUS.md)).
+- **[slime](examples/slime/README.md).** Use the `main` branch of
+  [FirstLight-org/slime](https://github.com/FirstLight-org/slime/tree/main).
+  `examples/slime/run_isoexec.sh` calls `python -m isoexec.integrations.slime.train` to run slime's training
+  loop with IsoExec's Megatron trainer model and SGLang engine model (`isoexec.runtimes.sglang`, SGLang 0.5.23).
+  This integration has not been run on a GPU at this revision (see [STATUS.md](STATUS.md)).
 
 Both integrations reject vLLM's `use_fp64_gumbel=True` before starting workers. Leave it unset or
 set it to `False` for FP32 Gumbel sampling. Disabling the fused sampler does not lift this restriction.

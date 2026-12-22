@@ -1,6 +1,6 @@
 # slime example: GRPO on GSM8K
 
-`run_isoexec.sh` runs [slime](https://github.com/FirstLight-org/slime/tree/isoexec-integration)'s GRPO
+`run_isoexec.sh` runs [slime](https://github.com/FirstLight-org/slime/tree/main)'s GRPO
 loop with IsoExec's models: the Megatron trainer model (`isoexec.runtimes.megatron`) and the SGLang
 engine model (`isoexec.runtimes.sglang`). slime keeps its rollout, loss, batching, optimizer and weight
 transport. `run_native.sh` is the same run with slime's and SGLang's own models.
@@ -10,7 +10,7 @@ form.
 
 ## Requirements
 
-- slime from the `isoexec-integration` branch, with its Megatron and SGLang 0.5.23 environment. The
+- The `main` branch of FirstLight-org/slime with its Megatron and SGLang 0.5.23 environment. The
   integration uses that branch's hooks: the actor class passed to `train.main`, the overridable model,
   optimizer and weight-updater construction, the optimizer-step callbacks, `--force-recompute-log-probs`,
   `--rollout-env-vars` and `--custom-sglang-init-path`.
@@ -23,10 +23,19 @@ form.
 
 ## Run
 
+From the IsoExec directory, clone the fork once. If you already have FirstLight-org/slime on `main`,
+set `SLIME_ROOT` to that checkout instead.
+
+```bash
+git clone --branch main https://github.com/FirstLight-org/slime.git ../slime
+export SLIME_ROOT="$(cd ../slime && pwd)"
+```
+
+Prepare GSM8K and start Ray from the IsoExec directory.
+
 ```bash
 python examples/slime/make_gsm8k_data.py /path/to/gsm8k/main /path/to/gsm8k-slime
 
-export SLIME_ROOT=/path/to/slime
 export PYTHONPATH="$PWD:$SLIME_ROOT:$PWD/examples/slime${PYTHONPATH:+:$PYTHONPATH}"
 # Start Ray after setting the worker import paths. Use --num-gpus 4 for the MoE example below.
 ray start --head --num-gpus 1 --disable-usage-stats
