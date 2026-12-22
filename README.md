@@ -115,11 +115,25 @@ python examples/verl_mrv2/collect_receipt.py --run-dir "$RUN_DIR" --case "$CASE"
 | --- | --- | --- | --- |
 | DeepSeek V4.1 Flash (text) | Blackwell | `isoexec.models.deepseek_v4_1_flash` | `deepseek-ai/DeepSeek-V4.1-Flash` |
 | GLM-5.3-Flash | Blackwell | `isoexec.models.glm5_3_flash` | `zai-org/GLM-5.3-Flash-BF16` |
-| Qwen3.5 | Hopper, Blackwell | `isoexec.models.qwen3_5` | `Qwen/Qwen3.5-0.8B`<br>`Qwen/Qwen3.5-9B` |
-| Qwen3.5 MoE | Hopper, Blackwell | `isoexec.models.qwen3_5_moe` | `Qwen/Qwen3.5-35B-A3B-Base` |
+| Qwen3.8 | Hopper, Blackwell | `isoexec.models.qwen3_5` | `Qwen/Qwen3.8-27B` |
+| Qwen3.6 | Hopper, Blackwell | `isoexec.models.qwen3_5` | `Qwen/Qwen3.6-27B` |
+| Qwen3.6 MoE | Hopper, Blackwell | `isoexec.models.qwen3_5_moe` | `Qwen/Qwen3.6-35B-A3B` |
+| Qwen3.5 | Hopper, Blackwell | `isoexec.models.qwen3_5` | `Qwen/Qwen3.5-0.8B`<br>`Qwen/Qwen3.5-2B`<br>`Qwen/Qwen3.5-9B` |
+| Qwen3.5 MoE | Hopper, Blackwell | `isoexec.models.qwen3_5_moe` | `Qwen/Qwen3.5-35B-A3B`<br>`Qwen/Qwen3.5-35B-A3B-Base` |
 | Qwen2 MoE | Hopper, Blackwell | `isoexec.models.qwen2_moe` | `Qwen/Qwen1.5-MoE-A2.7B` |
 | Qwen3 | Hopper | `isoexec.models.qwen3` | `Qwen/Qwen3-8B` |
 | Qwen3 MoE | Hopper | `isoexec.models.qwen3_moe` | `Qwen/Qwen3-30B-A3B` |
+
+### End-to-End RL Validation
+
+Each framework and model pair below passes end-to-end RL training steps. Rollout and trainer logprobs match bit
+for bit on each token position.
+
+| Framework | Model |
+| --- | --- |
+| verl | Qwen1.5-MoE-A2.7B, Qwen3.5-0.8B, Qwen3.8-27B |
+| slime | Qwen3.5-35B-A3B, Qwen3.8-27B |
+| SkyRL | Qwen1.5-MoE-A2.7B, Qwen3.5-0.8B, Qwen3.5-35B-A3B-Base, Qwen3.8-27B, GLM-5.3-Flash-BF16, DeepSeek-V4.1-Flash |
 
 ## Integrations
 
