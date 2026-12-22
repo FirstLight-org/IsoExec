@@ -1,14 +1,17 @@
 # IsoExec status
 
-This release ships one model API, two runtimes and two RL integrations:
+This release ships one model API, two qualified runtimes and two qualified RL integrations, plus an SGLang
+runtime and a slime integration that are not yet qualified at this revision:
 
 | Area | Shipped |
 | --- | --- |
 | Model packages | `isoexec.models.qwen3_5` (Qwen3.5 dense), `isoexec.models.qwen3_5_moe` (Qwen3.5 MoE text), `isoexec.models.qwen2_moe` (Qwen1.5-MoE), `isoexec.models.qwen3` (Qwen3 dense), `isoexec.models.qwen3_moe` (Qwen3 MoE) |
 | Trainer runtime | Megatron (`isoexec.runtimes.megatron`) |
 | Inference runtime | vLLM (`isoexec.runtimes.vllm`) |
+| | SGLang 0.5.23 (`isoexec.runtimes.sglang`), not qualified at this revision; see [slime and SGLang](#slime-and-sglang) |
 | Integrations | verl (`isoexec.integrations.verl`): verl's GRPO trainer with IsoExec's Megatron engine and vLLM Model Runner V2 rollouts, enabled by `isoexec.enable=true` |
 | | SkyRL (`isoexec.integrations.skyrl`): Megatron training with vLLM rollouts (Model Runner V2) on SkyRL, through SkyRL's `isoexec` config field |
+| | slime (`isoexec.integrations.slime`): slime's training loop with IsoExec's Megatron trainer model and SGLang engine model, started with `python -m isoexec.integrations.slime.train`; not qualified at this revision |
 
 A model package is an `nn.Module` built from `isoexec.nn` components (`model.py`) plus its
 Hugging Face checkpoint conversions (`weight.py`), selected with
@@ -56,6 +59,24 @@ The verl integration runs on Model Runner V2 (CUDA-graph mode `FULL_AND_PIECEWIS
 Set `TRAINING_STEPS=1` for the one-update qualification cases (dense, MoE, Qwen1.5-MoE) with
 W0 weight sync, a rollout whose every full-vocabulary row is compared with Megatron rescoring, one
 optimizer update, W1 sync and a second comparison.
+
+## slime and SGLang
+
+The slime integration and the SGLang runtime have not been run on a GPU at this revision. Their CPU tests
+(`isoexec/runtimes/sglang/tests`, `isoexec/integrations/slime/tests`,
+`isoexec/ops/gdn/gdn_recurrent_sm90/tests/test_row_state_cpu.py`) replace the kernels and SGLang's
+scheduler boundaries; the `*_gpu.py` tests beside them have not been run here.
+
+An earlier revision of this integration completed a 3-rollout slime GRPO run of Qwen3.8-27B on 8 x H100
+(SM90) with CPR GDN state: all sampled-token log probabilities reported by the SGLang engines equalled the
+Megatron trainer's recomputed values bit for bit (0 mismatches). That revision installed the SegTree GEMM
+as the only matrix-multiply provider on both sides and kept CPR state in a request-owned layout; this
+revision uses the same provider selection as the vLLM runtime and addresses CPR state by pool row. The result does not carry over to this revision until the run is repeated.
+
+Not covered by that run or by any GPU run: the native recurrent GDN state under SGLang
+(`gdn_recurrent_sm90` rows), `--offload-train`/`--offload-rollout`, context parallelism in the engine,
+MoE model packages under SGLang, and SM100. The SGLang runtime binds row-addressed GDN state for the SM90
+families only and refuses placement-bound model packages.
 
 ## Limits
 

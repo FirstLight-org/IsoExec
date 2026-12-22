@@ -233,6 +233,53 @@ class CprSm90GDN(RecurrentGDN):
         entries.update(zip((id(p) for p in group.pools), _decode_rows(slots, group.pools)))
         return entries.pop(id(self))
 
+    # -- row-addressed API: the host names pool rows itself (SGLang's mamba slots), with no slot map, no LRU
+    # stamp and no host row ids. Same conv and core calls as ``prefill``/``decode`` above. ----------------
+    #: Row-addressed callers may share one normalized recurrence slot tensor across layers (decode_rows).
+    accepts_decode_slot_in = True
+
+    def row_state(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(conv_state, ssm_state)``, each ``[rows, ...]``: everything one pool row holds. A record
+        carries its own position, so copying a row's entries of both moves the sequence state, and an
+        all-zero row is the fresh state."""
+        return self.conv_state, self.ssm_state
+
+    @torch.no_grad()
+    def prefill_rows(self, x, a, b, cu, cu_host, *, conv_rows, has, slot_in, slot_out):
+        """Packed varlen prefill addressed by pool rows; returns ``o [T, HV, DV]``.
+
+        Sequence ``s`` convolves from row ``conv_rows[s]`` when ``has[s]`` and leaves its window there
+        (a negative row is neither read nor written). Its recurrence continues from row ``slot_in[s]``
+        and leaves its state in row ``slot_out[s]`` (negative: fresh / discard); a row one sequence
+        writes must not be read by another sequence of the same call. ``conv_rows``, ``slot_in`` and
+        ``slot_out`` are int32 and ``has`` bool, one entry per sequence, on the device; ``cu_host`` is
+        the host copy of ``cu``."""
+        y = conv.causal_conv1d_fn(x.transpose(0, 1), self.conv_weight, self.conv_bias, activation=self.activation,
+                                  conv_states=self.conv_state, has_initial_state=has, cache_indices=conv_rows,
+                                  query_start_loc=cu, metadata=None, null_block_id=-1).transpose(0, 1)
+        q, k, v, a, b = self._split_qkv_raw(y, a, b)
+        n = len(cu_host) - 1
+        return ops.prefill(q, k, v, a, b, self.A_log, self.dt_bias, cu[: n + 1], state=self.records,
+                           slot_in=slot_in, slot_out=slot_out,
+                           cu_seqlens_cpu=torch.as_tensor(list(cu_host), dtype=torch.int64))
+
+    @torch.no_grad()
+    def decode_rows(self, rows32, x, a, b, *, slot_in=None):
+        """One decode step for N requests on rows ``rows32`` (int32; a row ``<= 0`` is a padded lane, the
+        core's NULL lane). Host-free and shaped by N alone, so it captures into a CUDA graph as-is; q/k/v
+        are column views of the conv output exactly as in :meth:`decode`. ``slot_in`` may carry the
+        caller's once-per-step normalization of ``rows32`` (positive rows kept, padding -1), shared by
+        every layer; the convolution still reads ``rows32``."""
+        y = conv.causal_conv1d_update(x, self.conv_state, self.conv_weight, self.conv_bias, self.activation,
+                                      conv_state_indices=rows32)
+        T = y.shape[0]
+        kd = self.num_k_heads * self.head_k_dim
+        q = y[:, :kd].view(T, self.num_k_heads, self.head_k_dim)
+        k = y[:, kd:2 * kd].view(T, self.num_k_heads, self.head_k_dim)
+        v = y[:, 2 * kd:].view(T, self.num_v_heads, self.head_v_dim)
+        lanes = torch.where(rows32 > 0, rows32, self._null32) if slot_in is None else slot_in
+        return ops.decode(q, k, v, a, b, self.A_log, self.dt_bias, self.records, lanes)
+
 
 def _decode_rows(slots, pools):
     """``[(rows32, lane32, pos32)]`` for ``pools`` on one step's ``slots``, stamping each pool once, in one launch

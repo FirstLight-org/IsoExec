@@ -35,19 +35,23 @@ def build_model(
     pg_collection: ProcessGroupCollection,
     transformer_config_kwargs: Mapping[str, Any],
     cp_layout: str | None = None,
+    model_cls: type[MegatronModel] = MegatronModel,
 ) -> MegatronModel:
     """Return a native model with every registered parameter loaded.
 
     The caller installs trainer kernels and initializes process groups before
     construction. Capture uses the requested training mode and token bound.
     Native configuration uses captured component dimensions and the supplied
-    parallelism and determinism settings.
+    parallelism and determinism settings; ``calculate_per_token_loss`` is off unless supplied.
+    ``model_cls`` lets a host adapt the native forward's keyword surface; it must subclass ``MegatronModel``.
 
     Raises:
         ValueError: The checkpoint does not cover every registered parameter.
     """
     from isoexec.core import load_timers
 
+    if not issubclass(model_cls, MegatronModel):
+        raise TypeError("model_cls must subclass MegatronModel")
     lap = load_timers.Lap()
     author = source.build_meta(raw_config).train(training)
     lap("model_init.build_meta")
@@ -59,10 +63,9 @@ def build_model(
     from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
     config = make_transformer_config(
-        execution_graph, **transformer_config_kwargs, bf16=True,
+        execution_graph, **{"calculate_per_token_loss": False, **transformer_config_kwargs}, bf16=True,
         params_dtype=torch.bfloat16, pipeline_dtype=torch.bfloat16,
-        gradient_accumulation_fusion=False, variable_seq_lengths=True,
-        calculate_per_token_loss=False, perform_initialization=False,
+        gradient_accumulation_fusion=False, variable_seq_lengths=True, perform_initialization=False,
     )
     # Megatron's own pipeline stage layout: each rank's [first, last) decoder rows.
     offsets = [get_transformer_layer_offset(config, vp_stage=None, pp_rank=rank)
@@ -71,8 +74,8 @@ def build_model(
                         for rank, offset in enumerate(offsets))
     definition = define_stage(execution_graph, assignments, pp_rank=pg_collection.pp.rank())
     lap("model_init.capture")
-    model = MegatronModel(definition, source=source, hf_config=source.build_config(raw_config), config=config,
-                          pg_collection=pg_collection, cp_layout=cp_layout, checkpoint_path=checkpoint_path)
+    model = model_cls(definition, source=source, hf_config=source.build_config(raw_config), config=config,
+                      pg_collection=pg_collection, cp_layout=cp_layout, checkpoint_path=checkpoint_path)
     # packages compile their shape-specialised JIT kernels here, at placement, before the load and the first step
     warm = getattr(author, "warm_trainer_kernels", None)
     if warm is not None:
@@ -103,17 +106,59 @@ def build_model(
     return model
 
 
+def _ddp_without_host_backup(build):
+    """Run ``build`` with its large CUDA ``torch.zeros`` allocations in a torch_memory_saver region that keeps
+    no host copy.
+
+    Megatron's DDP constructor allocates one parameter buffer and one gradient buffer per bucket group with
+    ``torch.zeros(numel, device=cuda)``. Under torch_memory_saver every CUDA allocation is copied to host
+    memory at each pause and back at each resume unless it is made in a region with ``enable_cpu_backup=False``.
+    The caller restores the parameter values after a resume; gradients are zeroed before the next backward.
+    """
+    import operator
+
+    from torch_memory_saver import torch_memory_saver
+
+    original_zeros = torch.zeros
+    regions: list[int] = []
+
+    def zeros(*args, **kwargs):
+        try:
+            numel = operator.index(args[0]) if len(args) == 1 else 0
+        except TypeError:
+            numel = 0
+        device = kwargs.get("device")
+        if numel >= (1 << 26) and device is not None and torch.device(device).type == "cuda":
+            regions.append(numel)
+            with torch_memory_saver.region(tag="ddp_buffer", enable_cpu_backup=False):
+                return original_zeros(*args, **kwargs)
+        return original_zeros(*args, **kwargs)
+
+    torch.cuda.empty_cache()
+    torch.zeros = zeros
+    try:
+        ddp = build()
+    finally:
+        torch.zeros = original_zeros
+    if not regions:
+        raise RuntimeError("no DDP buffer allocation was seen: the buffers would keep a host backup")
+    return ddp
+
+
 def wrap_ddp_and_optimizer(
     model: MegatronModel,
     *,
     ddp_config: DistributedDataParallelConfig,
     optimizer_config: OptimizerConfig,
     optimizer_builder: Callable[..., MegatronOptimizer] | None = None,
+    ddp_buffer_host_backup: bool = True,
 ) -> tuple[DistributedDataParallel, MegatronOptimizer]:
     """Return native DDP and optimizer objects using the model's registered parameters.
 
     Both objects borrow the model's process groups. Install the native gradient
     finalizer and DDP no-sync callback on the model's configuration.
+    ``ddp_buffer_host_backup=False`` allocates the DDP parameter and gradient buffers without a
+    torch_memory_saver host copy (the caller must rewrite the parameters after a resume).
     """
     from megatron.core.distributed import DistributedDataParallel
     from megatron.core.distributed.finalize_model_grads import finalize_model_grads
@@ -139,7 +184,11 @@ def wrap_ddp_and_optimizer(
         layout = full_param_layout(model, packed_sites(sites), config=config, ddp_config=ddp_config,
                                    pg_collection=groups)
     extra = {} if layout is None else {"full_param_layout": layout}
-    ddp = DistributedDataParallel(config, ddp_config, model, pg_collection=groups, **extra)
+
+    def build_ddp():
+        return DistributedDataParallel(config, ddp_config, model, pg_collection=groups, **extra)
+
+    ddp = build_ddp() if ddp_buffer_host_backup else _ddp_without_host_backup(build_ddp)
     if layout is not None:
         from isoexec.ops.mm.packed_proj import attach_bucket_alias
 

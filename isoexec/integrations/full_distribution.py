@@ -175,3 +175,25 @@ def decode_packed_full_logprobs(payload: dict[str, Any]) -> np.ndarray:
     if not np.isfinite(rows).all():
         raise ValueError("full logprobs must be finite")
     return rows
+
+
+def pack_full_row(row: np.ndarray) -> str:
+    """One response position's complete ``[V]`` float32 row as base64 of its little-endian bytes."""
+    if not isinstance(row, np.ndarray) or row.ndim != 1 or row.size == 0 or row.dtype.kind != "f" \
+            or row.dtype.itemsize != 4:
+        raise ValueError("a full logprob row must be a non-empty one-dimensional float32 array")
+    return _base64.b64encode(memoryview(np.ascontiguousarray(row, dtype="<f4"))).decode("ascii")
+
+
+def decode_full_rows(rows: list[str], vocab_size: int | None = None) -> np.ndarray:
+    """Decode per-token packed rows into one ``[T, V]`` float32 matrix without changing a bit."""
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("full logprob rows must be a non-empty list of packed rows")
+    decoded = [np.frombuffer(_base64.b64decode(row, validate=True), dtype="<f4") for row in rows]
+    width = decoded[0].size if vocab_size is None else vocab_size
+    if width == 0 or any(row.size != width for row in decoded):
+        raise ValueError(f"full logprob rows must all have {width} vocabulary entries")
+    matrix = np.stack(decoded)
+    if not np.isfinite(matrix).all():
+        raise ValueError("full logprobs must be finite")
+    return matrix

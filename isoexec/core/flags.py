@@ -382,6 +382,25 @@ FLAGS: List[Flag] = [
         "[ISOEXEC-SHARD-SAMPLER] census). OFF restores the gathered path for every step.",
     ),
     Flag(
+        "ISOEXEC_SAMPLER_TEMP_SKIP",
+        "1",
+        ("engine",),
+        "skip unit-temperature scaling in qualified SGLang samplers",
+        DEPLOYMENT,
+        (TRAIN, ENGINE),
+        notes="SGLang only. Requires SGLang's native logits sanitizer to be enabled already, a successful startup "
+        "FP32 device division check, and versioned host-tracked unit-temperature metadata. Raw division may quiet "
+        "signaling NaNs, so identity is not claimed for arbitrary FP32 bit patterns. Missing SGLang hooks or "
+        "metadata retain the original division; this flag never enables the sanitizer.",
+    ),
+    Flag(
+        "ISOEXEC_SGLANG_FAULT", "", ("engine",),
+        "negative check that deliberately corrupts an applied weight byte",
+        FUNCTION, (ENGINE,),
+        notes="Unset in normal execution. Nonempty fault injection must be visible in the numerical "
+        "configuration because it can change applied model parameters.",
+    ),
+    Flag(
         "ISOEXEC_FUSED_SAMPLER",
         "1",
         ("engine",),
@@ -1790,6 +1809,8 @@ NUMERICS_SWITCHES: Tuple[str, ...] = (
     "ISOEXEC_PIK_SCHED_RACE",
     "ISOEXEC_ROPE_SM90_PDL",
     "ISOEXEC_ROPE_SM90_QK_WARP",
+    "ISOEXEC_SAMPLER_TEMP_SKIP",
+    "ISOEXEC_SGLANG_FAULT",
     "ISOEXEC_SHARD_SAMPLER",
     "ISOEXEC_TARGET_BATCH",
     "ISOEXEC_TRAINER_BUCKET_PACK",
