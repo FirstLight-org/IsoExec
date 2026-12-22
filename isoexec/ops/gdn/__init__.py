@@ -47,7 +47,7 @@ _EXPORTS = {
 # deliberately not exported as part of the architecture-neutral family contract.
 
 __all__ = list(_EXPORTS) + list(_SHARED_EXPORTS)
-__all__ += ["build_state_pool", "gdn_core", "refuse_incompatible_flags"]
+__all__ += ["build_row_pool", "build_state_pool", "gdn_core", "refuse_incompatible_flags", "state_row_bytes"]
 
 
 def gdn_core(q, k, v, alpha, beta, A_log, dt_bias, cu_seqlens, *, cu_seqlens_cpu=None):
@@ -88,6 +88,24 @@ def build_state_pool(**kwargs):
     from isoexec.ops.gdn.shared.gdn_cpr_state import build_cpr_gdn
 
     return build_cpr_gdn(**kwargs)
+
+
+def build_row_pool(**kwargs):
+    """Row-addressed state of the selected family, for a host that names pool rows itself (SGLang's mamba slots).
+    A family without a dedicated row builder (CPR) serves rows from its state pool."""
+    from isoexec.ops._dispatch import backend_module, selected
+
+    if selected("gdn") is not None:
+        family = backend_module("gdn", "")
+        return getattr(family, "build_row_pool", family.build_state_pool)(**kwargs)
+    return build_state_pool(**kwargs)
+
+
+def state_row_bytes(**kwargs):
+    """The selected row-addressed family's recurrence bytes per row and layer (``build_row_pool``'s state)."""
+    from isoexec.ops._dispatch import backend_module
+
+    return backend_module("gdn", "").state_row_bytes(**kwargs)
 
 
 def refuse_incompatible_flags():

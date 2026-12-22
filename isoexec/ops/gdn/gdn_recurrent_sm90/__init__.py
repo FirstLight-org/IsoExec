@@ -5,7 +5,8 @@ mamba pages) and ``refuse_incompatible_flags``. ``needs_native_cache`` tells the
 building the state until vLLM binds the layer's cache.
 """
 
-__all__ = ["build_state_pool", "gdn_core", "needs_native_cache", "refuse_incompatible_flags"]
+__all__ = ["build_row_pool", "build_state_pool", "gdn_core", "needs_native_cache", "refuse_incompatible_flags",
+           "state_row_bytes"]
 
 #: The engine state lives in the layer's bound vLLM mamba cache (``GDNStateLayer.bind_kv_cache``).
 needs_native_cache = True
@@ -21,6 +22,19 @@ def build_state_pool(**kwargs):
     from isoexec.ops.gdn.gdn_recurrent_sm90.engine_state import build_recurrent_sm90_gdn
 
     return build_recurrent_sm90_gdn(**kwargs)
+
+
+def build_row_pool(**kwargs):
+    """Row-addressed state for a host that names pool rows itself (SGLang's mamba slots)."""
+    from isoexec.ops.gdn.gdn_recurrent_sm90.engine_state import build_row_pool as build
+
+    return build(**kwargs)
+
+
+def state_row_bytes(**kwargs):
+    from isoexec.ops.gdn.gdn_recurrent_sm90.engine_state import state_row_bytes as size
+
+    return size(**kwargs)
 
 
 def refuse_incompatible_flags():
