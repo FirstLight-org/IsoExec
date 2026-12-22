@@ -137,6 +137,42 @@ def _safe_tensor_update(update):
     return update_weights_from_tensor
 
 
+def _export_static_state(export, model):
+    """Keep packed parameter storage out of SGLang's GPU snapshots of static buffers.
+
+    SGLang 0.5.23 clones every named buffer before pausing weights. The packed
+    buffers already belong to those weights and follow the same restore/update
+    lifecycle as their parameters. Never remove them from the live module.
+    """
+    from types import SimpleNamespace
+
+    from .model import SglangModel
+
+    if not isinstance(model, SglangModel):
+        return export(model)
+
+    from isoexec.ops.mm import packed_proj
+    from isoexec.ops.moe.shared import packed_experts
+
+    aliases = set()
+    for prefix, module in model.named_modules():
+        prefix = prefix + "." if prefix else ""
+        projection = packed_proj._state(module)
+        if projection is not None and packed_proj.check_module(module)[0]:
+            if projection.bufname in module._non_persistent_buffers_set:
+                aliases.add(prefix + projection.bufname)
+        experts = packed_experts._state(module)
+        if experts is not None and packed_experts.check_layer(module)[0]:
+            for role, _, _ in packed_experts._ROLES:
+                if experts[role].buffer_name in module._non_persistent_buffers_set:
+                    aliases.add(prefix + experts[role].buffer_name)
+
+    def named_buffers():
+        return ((name, buf) for name, buf in model.named_buffers() if name not in aliases)
+
+    return export(SimpleNamespace(named_buffers=named_buffers)) if aliases else export(model)
+
+
 def _unscaled_bytes(runner, stage_bytes: int) -> int:
     """This PP stage's bytes per slot in the whole-model terms SGLang multiplies by a stage's layer share.
 
@@ -165,19 +201,22 @@ def install() -> None:
         UpdateWeightsFromTensorReqOutput,
     )
     from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    from sglang.srt.managers.scheduler_components import weight_updater
     from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
     from sglang.srt.runtime_context import get_parallel
     from sglang.srt.utils import MultiprocessingSerializer
     from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 
+    SchedulerWeightUpdaterManager = weight_updater.SchedulerWeightUpdaterManager
     _relay_pp_weight_requests(Scheduler, (
         BeginWeightUpdateReqInput, EndWeightUpdateReqInput, GetWeightsByNameReqInput,
         InitWeightsUpdateGroupReqInput, DestroyWeightsUpdateGroupReqInput,
         UpdateWeightsFromTensorReqInput, UpdateWeightsFromDistributedReqInput,
     ))
     _relay_pp_full_logprobs(Scheduler, LogitsProcessorOutput)
+    export = weight_updater._export_static_state
+    weight_updater._export_static_state = lambda model: _export_static_state(export, model)
     WeightUpdater.update_weights_from_tensor = _safe_tensor_update(WeightUpdater.update_weights_from_tensor)
 
     def deserialize_own_rank(self, payload):
