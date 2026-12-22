@@ -10,14 +10,9 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "$HERE/args.sh"
 
-NATIVE_ARGS=(
-  --update-weight-use-session   # SGLang 0.5.23 requires a session for the initial sync and every update
-  --sglang-mamba-radix-cache-strategy extra_buffer   # the strategy the IsoExec engines run with
-)
-
 export PYTHONPATH="$SLIME_ROOT:$HERE${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_DEVICE_MAX_CONNECTIONS=1 PYTHONUNBUFFERED=1
-COMMAND=(python train.py "${COMMON_ARGS[@]}" "${NATIVE_ARGS[@]}")
+COMMAND=(python train.py "${COMMON_ARGS[@]}" "$@")
 if [[ "${DRY_RUN:-0}" == 1 ]]; then
   printf '%q ' "${COMMAND[@]}"; printf '\n'
   exit 0

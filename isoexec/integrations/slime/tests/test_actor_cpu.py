@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -74,6 +75,58 @@ def megatron_module(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_stateless_adam_requires_adam_and_no_save_optim(megatron_module):
+    args = SimpleNamespace(use_stateless_adam=False, optimizer="sgd", no_save_optim=False)
+    assert megatron_module._optimizer_builder(args) is None
+    args.use_stateless_adam = True
+    with pytest.raises(ValueError, match="--optimizer adam"):
+        megatron_module.initialize_model_and_optimizer(args, "actor")
+    args.optimizer = "adam"
+    with pytest.raises(ValueError, match="--no-save-optim"):
+        megatron_module.initialize_model_and_optimizer(args, "actor")
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_stateless_adam_wraps_only_optimizer_construction(megatron_module, monkeypatch, fail):
+    # Megatron builds its hybrid optimizer from both Adam and CPUAdam.
+    adam, cpu_adam, stateless = object(), object(), object()
+    host = SimpleNamespace(Adam=adam, CPUAdam=cpu_adam)
+    disabled = []
+    options = dict(config=object(), model_chunks=[object()], config_overrides={"fp32": {}},
+                   use_gloo_process_groups=False, pg_collection=object())
+
+    @contextmanager
+    def patch_adam(cls):
+        host.Adam = host.CPUAdam = cls
+        try:
+            yield
+        finally:
+            host.Adam, host.CPUAdam = adam, cpu_adam
+
+    def build(**kwargs):
+        assert kwargs == options and not torch.is_grad_enabled()
+        if fail:
+            raise RuntimeError("construction failed")
+        return host.Adam, host.CPUAdam
+
+    _module(monkeypatch, "slime.backends.megatron_utils.model", _patch_megatron_adam=patch_adam,
+            _disable_distributed_optimizer_state_initialization=disabled.append)
+    _module(monkeypatch, "slime.backends.megatron_utils.stateless_adam", StatelessAdam=stateless)
+    _module(monkeypatch, "megatron.core.optimizer", get_megatron_optimizer=build)
+    args = SimpleNamespace(use_stateless_adam=True, optimizer="adam", no_save_optim=True)
+    builder = megatron_module._optimizer_builder(args)
+    with torch.enable_grad():
+        if fail:
+            with pytest.raises(RuntimeError, match="construction failed"):
+                builder(**options)
+            assert not disabled
+        else:
+            result = builder(**options)
+            assert result == (stateless, stateless) and disabled == [result]
+        assert torch.is_grad_enabled()
+    assert (host.Adam, host.CPUAdam) == (adam, cpu_adam)
 
 
 @pytest.mark.parametrize("remote_nonfinite", [0, 1])

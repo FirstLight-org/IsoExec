@@ -122,6 +122,26 @@ def _relay_pp_full_logprobs(scheduler_cls, logits_output_cls) -> None:
     scheduler_cls._pp_prep_batch_result = prep_batch_result
 
 
+def _packed_weight_buffers(model) -> set[str]:
+    """Skip only verified, nonpersistent aliases that are already restored with the weights."""
+    from isoexec.ops.mm import packed_proj
+    from isoexec.ops.moe.shared import packed_experts
+
+    aliases = set()
+    for prefix, module in model.named_modules():
+        prefix = prefix + "." if prefix else ""
+        projection = packed_proj._state(module)
+        if projection is not None and packed_proj.check_module(module)[0]:
+            if projection.bufname in module._non_persistent_buffers_set:
+                aliases.add(prefix + projection.bufname)
+        experts = packed_experts._state(module)
+        if experts is not None and packed_experts.check_layer(module)[0]:
+            for role, _, _ in packed_experts._ROLES:
+                if experts[role].buffer_name in module._non_persistent_buffers_set:
+                    aliases.add(prefix + experts[role].buffer_name)
+    return aliases
+
+
 def _offload_static_state(export):
     """Keep SGLang's buffer snapshot off the GPU while the trainer owns the device.
 
@@ -134,7 +154,9 @@ def _offload_static_state(export):
     def export_static_state(model):
         if not isinstance(model, SglangModel):
             return export(model)
-        return {"buffers": [(name, buffer.detach().to("cpu", copy=True)) for name, buffer in model.named_buffers()]}
+        aliases = _packed_weight_buffers(model)
+        return {"buffers": [(name, buffer.detach().to("cpu", copy=True))
+                            for name, buffer in model.named_buffers() if name not in aliases]}
 
     return export_static_state
 
