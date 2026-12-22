@@ -1,4 +1,4 @@
-"""Class verdicts of the owner paths (barrier / NCCL owner, Lamport, flat) are scoped to the group that agreed them.
+"""Class verdicts of the owner and legacy paths are scoped to the group that agreed them.
 
 A verdict is the outcome of a group collective (legacy reference + trial run + ``_agree``). Keyed by the class
 alone, a rank in two groups of the same size (overlapping groups, or a group rebuilt with another membership)
@@ -35,6 +35,56 @@ def _clean(monkeypatch):
 
 class _Bufs:
     world = 2
+
+
+@pytest.mark.parametrize("path", ["vec", "fused", "root_cast"])
+def test_legacy_admission_enters_each_group_once(monkeypatch, path):
+    """Rank 1 has already used A. On B it must still enter exactly the same collectives as rank 2."""
+    from types import SimpleNamespace
+
+    entered = []
+    a, b = A[0], B[0]
+    monkeypatch.setattr(AR, "dist", SimpleNamespace(
+        is_initialized=lambda: True, get_world_size=len, get_process_group_ranks=list))
+    monkeypatch.setattr(AR, "_capturing", lambda: False)
+    monkeypatch.setattr(AR, "_fused_group_on", lambda group, device: True)
+    monkeypatch.setattr(AR, "_ROOT_CAST_ON", True)
+    monkeypatch.setattr(AR, "_ar_vec", lambda: 4)
+    monkeypatch.setattr(AR, "_p2p_unfused", lambda x, *args, **kw: x)
+    monkeypatch.setattr(AR, "_p2p_fused", lambda x, *args: x)
+    monkeypatch.setattr(AR, "tree_all_reduce", lambda x, group, root_dtype=None: x.to(root_dtype or x.dtype))
+    for prefix in ("_VEC", "_FUSED", "_ROOT_CAST"):
+        monkeypatch.setattr(AR, prefix + "_ADMIT", {})
+        monkeypatch.setattr(AR, prefix + "_COUNTS", getattr(AR, prefix + "_COUNTS").copy())
+
+    def agree(ok, group, device):
+        assert ok
+        entered.append(group)
+        return True
+
+    monkeypatch.setattr(AR, "_agree", agree)
+    x = torch.arange(8, dtype=torch.float32)
+    for group in (a, b, a, b):
+        if path == "vec":
+            assert AR._vec_resolved(2, x.numel(), x.dtype, x.dtype, False, x, group, None) == 4
+        elif path == "fused":
+            assert torch.equal(AR._tree_all_reduce_p2p(x, group, None), x)
+        else:
+            assert torch.equal(AR.tree_all_reduce_rounded(x, group), x.bfloat16())
+    assert entered == [a, b]
+
+
+def test_fused_barrier_uses_the_current_groups_peers(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(AR, "_FLAGS", {})
+    monkeypatch.setattr(AR, "_capturing", lambda: False)
+    monkeypatch.setattr(AR, "dist", SimpleNamespace(
+        is_initialized=lambda: True, get_world_size=len, get_process_group_ranks=list))
+    monkeypatch.setattr(AR, "_FlagPool", lambda nb, device, group: SimpleNamespace(nb=nb, peers=group))
+    first = AR._flag_pool(8, "cuda:1", A[0])
+    assert AR._flag_pool(8, "cuda:1", B[0]).peers == B[0]
+    assert AR._flag_pool(8, "cuda:1", A[0]) is first
 
 
 def _flat_cfg(scope):

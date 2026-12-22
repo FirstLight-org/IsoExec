@@ -42,6 +42,7 @@ placeholder that reaches ``main_grad`` some other way (a DDP hook ordered after 
 from __future__ import annotations
 
 import os
+import weakref
 
 import torch
 
@@ -61,7 +62,6 @@ SINK_ATTR = "_isoexec_wgrad_sink"
 _ARMED_ATTR = "_isoexec_wgrad_rearm"
 _DUMMIES: dict = {}
 _DUMMY_STORAGES: set = set()  # storage base of every cached placeholder (what a fused-only gradient views)
-_GRAD_ACCS: list = []  # keep the accumulators our re-arm hooks hang on alive, as DDP does
 #: Same-backward unfused contributions to a fused weight that the parameter hook handed to DDP's add.
 COUNTS = {"unfused_in_same_backward": 0}
 
@@ -122,31 +122,44 @@ def accumulate_into(sink, grad: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def _arm(p: torch.nn.Parameter) -> None:
-    """Register (once) a node post-hook on ``p``'s grad accumulator that clears the fusion flag.
+    """Register the flag reset on each live grad accumulator, after DDP's node hook.
 
-    Node post-hooks run in registration order, and DDP registered its hook at construction, so this
-    one runs after DDP has consumed the flag for this backward.
+    DDP owns the accumulator. Keeping it globally (or on its parameter) would keep the whole
+    gradient bucket alive after teardown. A weak reference to the post-hook lets us detect an
+    accumulator that expired between backwards without retaining its parameter.
     """
     if getattr(p, _ARMED_ATTR, False):
         return
-    with torch.enable_grad():  # callers run inside autograd.Function.forward, where grad mode is off
-        acc = p.expand_as(p).grad_fn.next_functions[0][0]
+    param_ref = weakref.ref(p)
 
-    def rearm(*_unused, p=p):
-        p.grad_added_to_main_grad = False
+    def install_rearm(param):
+        def rearm(*_unused):
+            if (weight := param_ref()) is not None:
+                setattr(weight, "grad_added_to_main_grad", False)
 
-    def unfused_contribution(grad, p=p):
+        torch.autograd.graph.get_gradient_edge(param).node.register_hook(rearm)
+        return weakref.ref(rearm)
+
+    post_hook = install_rearm(p)
+
+    def unfused_contribution(grad):
+        nonlocal post_hook
+        p = param_ref()
+        if p is None:
+            return None
+        if post_hook() is None:
+            # The tensor hook runs before AccumulateGrad, including on a freshly created node.
+            post_hook = install_rearm(p)
+
         # Runs on the summed gradient before the accumulator (and so before DDP's hook). A fused-only
         # gradient is a placeholder view; anything else carries an unfused contribution of this backward
         # (zeros + g == g), which DDP must add rather than skip.
         if getattr(p, "grad_added_to_main_grad", False) and not is_placeholder(grad):
-            p.grad_added_to_main_grad = False
+            setattr(p, "grad_added_to_main_grad", False)
             COUNTS["unfused_in_same_backward"] += 1
         return None
 
     p.register_hook(unfused_contribution)
-    acc.register_hook(rearm)
-    _GRAD_ACCS.append(acc)
     setattr(p, _ARMED_ATTR, True)
 
 

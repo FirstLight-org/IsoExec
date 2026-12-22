@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -150,7 +153,10 @@ def test_mm_trainer_accumulates_into_main_grad(fused, monkeypatch):
         else:
             want.add_(dy.t() @ x.detach())
     assert bitwise_equal(w.main_grad, want)
-    del ddp
+    weight_ref, grad_ref = weakref.ref(w), weakref.ref(getattr(w, "main_grad"))
+    del ddp, w
+    gc.collect()
+    assert weight_ref() is None and grad_ref() is None
 
 
 def test_fused_then_unfused_contribution_is_not_dropped():

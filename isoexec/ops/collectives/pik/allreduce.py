@@ -290,11 +290,12 @@ def gather_last_dim(local: torch.Tensor, group, out: torch.Tensor) -> bool:
         pool = _SYM_IN.get((local.device, _group_key(group), local.dtype))
         if pool is None or pool.cap < n:  # a rendezvous cannot run inside a capture
             return False
-    else:
-        try:
-            pool = _sym_in_pool(n, local.device, group, local.dtype)
-        except SymmetricSetupSkew:  # raised on every rank of the group: all take NCCL together
-            return False
+    try:
+        # A sized pool must still go through _get_sym_pool: it records the captured
+        # pointers so a larger eager gather cannot free them before graph replay.
+        pool = _sym_in_pool(n, local.device, group, local.dtype)
+    except SymmetricSetupSkew:  # raised on every rank of the group: all take NCCL together
+        return False
     from .lane import fence
 
     fence(local.device)  # an overlapped collective on a lane may still read this pool
@@ -412,7 +413,7 @@ def _vec_resolved(world, n, dt_in, dt_out, branch_push, partial, group, root_dty
     want = _ar_vec()
     if want == 1:
         return 1
-    key = (world, n, str(dt_in), str(dt_out), "push" if branch_push else "local", want)
+    key = (_group_key(group), partial.device, world, n, str(dt_in), str(dt_out), "push" if branch_push else "local", want)
     verdict = _VEC_ADMIT.get(key)
     if verdict is not None:
         return verdict
@@ -521,6 +522,8 @@ def fused_counts() -> dict:
 
 def _group_key(group):
     try:
+        if group is None:
+            group = dist.group.WORLD
         return tuple(dist.get_process_group_ranks(group))
     except Exception:  # noqa: BLE001 -- default group, or an older torch
         return id(group)
@@ -630,7 +633,8 @@ _FLAG_KEEP: list = []
 
 
 def _flag_pool(nb: int, device, group) -> _FlagPool:
-    key = (device, dist.get_world_size(group) if dist.is_initialized() else 1)
+    # The barrier publishes to the peers that rendezvoused this allocation.
+    key = (device, _group_key(group))
     pool = _FLAGS.get(key)
     if pool is None or pool.nb < nb:
         if _capturing():
@@ -788,7 +792,7 @@ def _tree_all_reduce_p2p(partial: torch.Tensor, group, out: torch.Tensor | None,
 
     n = partial.numel()
     dt_out = root_dtype if root_dtype is not None else partial.dtype
-    key = (world, n, str(partial.dtype), str(dt_out))
+    key = (_group_key(group), partial.device, world, n, str(partial.dtype), str(dt_out))
     verdict = _FUSED_ADMIT.get(key)
     if verdict is None:
         if world < 2 or (world & (world - 1)):
@@ -838,7 +842,8 @@ def tree_all_reduce_rounded(
     if not (_ROOT_CAST_ON and want_narrow and world > 1):
         return tree_all_reduce(partial, group=group).to(out_dtype)
 
-    key = (world, partial.numel(), str(partial.dtype))
+    # A cache miss runs extra collectives. Only members of this group can reuse its verdict.
+    key = (_group_key(group), partial.device, world, partial.numel(), str(partial.dtype))
     verdict = _ROOT_CAST_ADMIT.get(key)
     if verdict is None:
         if _capturing():

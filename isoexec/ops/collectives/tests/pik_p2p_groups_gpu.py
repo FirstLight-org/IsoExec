@@ -18,6 +18,7 @@ A watchdog names the phase and exits non-zero instead of hanging.
 
     CUDA_VISIBLE_DEVICES=0,1 python isoexec/ops/collectives/tests/pik_p2p_groups_gpu.py --world 2
     CUDA_VISIBLE_DEVICES=0,1,2,3 python isoexec/ops/collectives/tests/pik_p2p_groups_gpu.py --world 4
+    python isoexec/ops/collectives/tests/pik_p2p_groups_gpu.py --world 4 --check-admission
 """
 
 from __future__ import annotations
@@ -66,6 +67,9 @@ class _Watchdog:
 
 def worker(rank: int, world: int, port: int, args) -> None:
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    if args.check_admission:
+        os.environ.update(ISOEXEC_PIK_OWNER_AR="0", ISOEXEC_PIK_AR_VEC="4",
+                          ISOEXEC_PIK_FUSED_BARRIER="1", ISOEXEC_PIK_FUSED_ROOT_CAST="1")
     dev = torch.device("cuda", rank)
     torch.cuda.set_device(dev)
     dist.init_process_group("nccl", rank=rank, world_size=world, device_id=dev)
@@ -123,6 +127,25 @@ def worker(rank: int, world: int, port: int, args) -> None:
                 dog.enter(f"half-size groups {name} iter {it}")
                 for n in SIZES:
                     both(torch.randn(n, device=dev, generator=g), mine[name], f"{name} n={n} iter {it}")
+        if args.check_admission:
+            # Warm both pairs of groups equally, including the BF16 output pool. Then only
+            # {0,1} admits a new shape. On {0,2}, rank 0 must enter the same trials as rank 2.
+            dog.enter("warm overlapping groups")
+            for group in mine.values():
+                AR.tree_all_reduce_rounded(torch.randn(1024, device=dev, generator=g), group)
+            for name, ranks in (("block", (0, 1)), ("strided", (0, 2))):
+                dog.enter(f"overlapping groups {ranks}")
+                if rank in ranks:
+                    group = mine[name]
+                    partial = torch.randn(16384, device=dev, generator=g)
+                    ref = AR.tree_all_reduce(partial, group=group, backend="nccl").bfloat16()
+                    counters = {"root": AR.root_cast_counts, "vec": AR.vec_counts, "fused": AR.fused_counts}
+                    before = {key: read()["admitted"] for key, read in counters.items()}
+                    check(f"new shape {ranks}", AR.tree_all_reduce_rounded(partial, group), ref)
+                    for key, read in counters.items():
+                        assert read()["admitted"] > before[key], f"{ranks}: no new {key} admission"
+                    check(f"cached shape {ranks}", AR.tree_all_reduce_rounded(partial, group), ref)
+                dist.barrier()
         # Then one family alone, its pools already rendezvoused (the warmed steady state): the even-rank
         # strided group calls while the odd ranks are elsewhere, as a DP peer would be. A pool tied to the
         # block group's ranks would wait on an odd rank that never arrives.
@@ -203,7 +226,11 @@ def main() -> int:
     ap.add_argument("--world", type=int, default=2)
     ap.add_argument("--iters", type=int, default=3)
     ap.add_argument("--timeout", type=float, default=120.0)
+    ap.add_argument("--check-admission", action="store_true",
+                    help="exercise the legacy vec, fused barrier and root cast checks on overlapping pairs")
     args = ap.parse_args()
+    if args.check_admission and args.world != 4:
+        ap.error("--check-admission needs --world 4")
     mp.spawn(worker, args=(args.world, _port(), args), nprocs=args.world, join=True)
     return 0
 
