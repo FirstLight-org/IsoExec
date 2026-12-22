@@ -92,6 +92,7 @@ The configuration check prints `"dry_check": "PASS"`. After training, check for 
 | Model | NVIDIA GPUs | Package | Checkpoints |
 | --- | --- | --- | --- |
 | DeepSeek V4.1 Flash (text) | B200 | `isoexec.models.deepseek_v4_1_flash` | `deepseek-ai/DeepSeek-V4.1-Flash` |
+| GLM-5.3-Flash | B200 | `isoexec.models.glm5_3_flash` | `zai-org/GLM-5.3-Flash-BF16` |
 | Qwen3.5 | H100, H200, B200 | `isoexec.models.qwen3_5` | `Qwen/Qwen3.5-0.8B`<br>`Qwen/Qwen3.5-9B` |
 | Qwen3.5 MoE | H100, H200, B200 | `isoexec.models.qwen3_5_moe` | `Qwen/Qwen3.5-35B-A3B-Base` |
 | Qwen2 MoE | H100, H200, B200 | `isoexec.models.qwen2_moe` | `Qwen/Qwen1.5-MoE-A2.7B` |
