@@ -122,6 +122,23 @@ def _relay_pp_full_logprobs(scheduler_cls, logits_output_cls) -> None:
     scheduler_cls._pp_prep_batch_result = prep_batch_result
 
 
+def _offload_static_state(export):
+    """Keep SGLang's buffer snapshot off the GPU while the trainer owns the device.
+
+    SGLang 0.5.23 clones every named buffer on its current device, including the
+    packed buffers that alias the model's expert weights. Its restore already
+    copies by name into the original storage, so only the snapshot has to move.
+    """
+    from .model import SglangModel
+
+    def export_static_state(model):
+        if not isinstance(model, SglangModel):
+            return export(model)
+        return {"buffers": [(name, buffer.detach().to("cpu", copy=True)) for name, buffer in model.named_buffers()]}
+
+    return export_static_state
+
+
 def _safe_tensor_update(update):
     """Return a native model's load error before SGLang's TP barrier."""
     def update_weights_from_tensor(self, *args, **kwargs):
@@ -165,7 +182,7 @@ def install() -> None:
         UpdateWeightsFromTensorReqOutput,
     )
     from sglang.srt.managers.scheduler import Scheduler
-    from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
+    from sglang.srt.managers.scheduler_components import weight_updater as scheduler_weights
     from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.model_executor.model_runner_components.weight_updater import WeightUpdater
     from sglang.srt.runtime_context import get_parallel
@@ -189,6 +206,8 @@ def install() -> None:
         return MultiprocessingSerializer.deserialize(payload[index])
 
     BaseTpWorker.deserialize_own_rank = deserialize_own_rank
+    scheduler_weights._export_static_state = _offload_static_state(scheduler_weights._export_static_state)
+    SchedulerWeightUpdaterManager = scheduler_weights.SchedulerWeightUpdaterManager
     begin, end = SchedulerWeightUpdaterManager.begin_weight_update, SchedulerWeightUpdaterManager.end_weight_update
 
     def begin_weight_update(self, recv_req):
