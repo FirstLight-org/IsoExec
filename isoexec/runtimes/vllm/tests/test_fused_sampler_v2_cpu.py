@@ -312,11 +312,15 @@ def _specialization(value):
 def test_gumbel_warmup_is_the_launch_v2s_sampler_makes(monkeypatch, fp64):
     """Each launch ``Sampler._sample_random`` makes on a handed-back step (FP32 rows of the head's padded stride, or
     V2's contiguous FP32 copy) is one of the warmup's cases, argument for argument as Triton keys it."""
+    import inspect
+
     from vllm.v1.worker.gpu.sample import gumbel
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
     vocab, padded = 1000, 1024           # strides in different Triton classes (1000 % 16 != 0)
-    names = gumbel._gumbel_sample_kernel.arg_names
+    # vLLM's TritonPlaceholder leaves the Python function undecorated on CPU hosts.
+    kernel = gumbel._gumbel_sample_kernel
+    names = list(inspect.signature(kernel).parameters) if inspect.isfunction(kernel) else kernel.arg_names
     launches = _Launches()
     monkeypatch.setattr(gumbel, "_gumbel_sample_kernel", launches)
     states = SimpleNamespace(temperature=SimpleNamespace(gpu=torch.ones(SLOTS)),

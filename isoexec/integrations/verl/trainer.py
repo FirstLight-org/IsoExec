@@ -356,8 +356,9 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
 
         # The sync StreamingDataloader dispatches fresh prompts on demand. Its step k
         # consumes weights k-1. Keep the trainer at its one completed optimizer step.
+        partition = "train"
         batch, _, _ = self._sample_replay(
-            global_steps=self.global_steps + 1, partition_id="train", batch_size=self.config.data.train_batch_size,
+            global_steps=self.global_steps + 1, partition_id=partition, batch_size=self.config.data.train_batch_size,
         )
         try:
             # The regular sample already closed the rollout profiler for this step.
@@ -366,7 +367,7 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
             batch = self._balance_batch(batch, metrics=metrics)
             self._compute_old_log_prob(batch, metrics)
         finally:
-            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            tq.kv_clear(keys=batch.keys, partition_id=partition)
 
 
 @register_trainer(MULTI_STEP_TRAINER_MODE)
