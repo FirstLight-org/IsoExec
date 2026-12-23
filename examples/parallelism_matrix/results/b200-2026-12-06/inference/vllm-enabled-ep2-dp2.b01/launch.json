@@ -1,0 +1,6 @@
+{
+  "case": "vllm-enabled-ep2-dp2",
+  "status": "ok",
+  "step_exit_code": 0,
+  "exit_code": 0
+}

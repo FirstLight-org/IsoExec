@@ -1,0 +1,151 @@
+{
+  "arm": "isoexec",
+  "nodes": [
+    {
+      "gpus": [
+        {
+          "index": "0",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "1",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "2",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "3",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "4",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "5",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "6",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "7",
+          "name": "NVIDIA B200"
+        }
+      ],
+      "host": "node-001",
+      "sources": {
+        "isoexec": {
+          "commit": "0a16e6202f98946d75807b408b38c934aa0734c6",
+          "dirty": []
+        },
+        "skyrl": {
+          "commit": "b3f1dcfa1166a1a067dbd94a6b5ae967d053915a",
+          "dirty": [],
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      }
+    },
+    {
+      "gpus": [
+        {
+          "index": "0",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "1",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "2",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "3",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "4",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "5",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "6",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "7",
+          "name": "NVIDIA B200"
+        }
+      ],
+      "host": "node-003",
+      "sources": {
+        "isoexec": {
+          "commit": "0a16e6202f98946d75807b408b38c934aa0734c6",
+          "dirty": []
+        },
+        "skyrl": {
+          "commit": "b3f1dcfa1166a1a067dbd94a6b5ae967d053915a",
+          "dirty": [],
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      }
+    },
+    {
+      "gpus": [
+        {
+          "index": "0",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "1",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "2",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "3",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "4",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "5",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "6",
+          "name": "NVIDIA B200"
+        },
+        {
+          "index": "7",
+          "name": "NVIDIA B200"
+        }
+      ],
+      "host": "node-002",
+      "sources": {
+        "isoexec": {
+          "commit": "0a16e6202f98946d75807b408b38c934aa0734c6",
+          "dirty": []
+        },
+        "skyrl": {
+          "commit": "b3f1dcfa1166a1a067dbd94a6b5ae967d053915a",
+          "dirty": [],
+          "uv_lock_sha256": "27f0790391ca92ad0ccd6135db5f825bc3bdc3945748108492c2eec5e96b4018"
+        }
+      }
+    }
+  ],
+  "problems": [],
+  "warnings": []
+}
