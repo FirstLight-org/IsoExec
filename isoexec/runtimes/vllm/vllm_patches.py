@@ -591,6 +591,20 @@ def patch_vllm_load_timers() -> bool:
     return True
 
 
+def _timed_forward_factory(create_forward_fn, marks):
+    last_desc = None
+
+    def create(desc, *args, **kwargs):
+        nonlocal last_desc
+        # Warmup and capture can call the factory twice for the same descriptor.
+        if desc is not last_desc:
+            marks.append((f"{desc.cg_mode.name}.{desc.num_tokens}", time.monotonic()))
+            last_desc = desc
+        return create_forward_fn(desc, *args, **kwargs)
+
+    return create
+
+
 def _install_load_timers() -> bool:
     try:
         from vllm.v1.worker import gpu_worker
@@ -669,12 +683,7 @@ def _install_load_timers() -> bool:
 
     def capture_timed(self, create_forward_fn, *args, **kwargs):
         marks = []
-
-        def create(desc, warmup):
-            if warmup:
-                marks.append((f"{desc.cg_mode.name}.{desc.num_tokens}", time.monotonic()))
-            return create_forward_fn(desc, warmup=warmup)
-
+        create = _timed_forward_factory(create_forward_fn, marks)
         with load_timers.phase("engine.graph_capture"):
             result = capture(self, create, *args, **kwargs)
         end = time.monotonic()
