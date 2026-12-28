@@ -5,7 +5,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from isoexec.runtimes.vllm.validation import kv_cache_refusal, structured_outputs_refusal
+from isoexec.runtimes.vllm.validation import kv_cache_refusal, structured_outputs_refusal, uses_v2_model_runner
+
+
+@pytest.mark.parametrize("version,expected", [("0.33.0", False), ("0.34.0", True), ("0.35.0.0+cu130", True)])
+def test_runner_selection_without_selector(monkeypatch, version, expected):
+    monkeypatch.setattr("importlib.metadata.version", lambda name: version)
+    assert uses_v2_model_runner(SimpleNamespace()) is expected
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_explicit_runner_selection_wins(selected):
+    assert uses_v2_model_runner(SimpleNamespace(use_v2_model_runner=selected)) is selected
 
 
 def _config(*, backend="auto", cache_dtype="auto", dtype=torch.bfloat16):

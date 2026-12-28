@@ -16,6 +16,8 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from isoexec.ops.kda.glm_sm100.engine import KdaStatePool
 from isoexec.ops.kda.glm_sm100.spec import CHUNK_LENGTH
 
+from .validation import uses_v2_model_runner
+
 
 def native_state_shapes(local_heads):
     conv, records = KdaStatePool.state_shapes(1, local_heads)
@@ -34,7 +36,7 @@ class ScheduledKdaMetadataBuilder(GDNAttentionMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if vllm_config.use_v2_model_runner and device.type == "cuda":
+        if device.type == "cuda" and uses_v2_model_runner(vllm_config):
             self.supports_update_block_table = True
             self.mamba_aligned_state_indices = None
 

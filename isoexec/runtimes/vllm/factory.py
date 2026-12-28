@@ -23,6 +23,7 @@ from .validation import (
     kv_cache_refusal,
     parallel_config_context_parallel_refusal,
     structured_outputs_refusal,
+    uses_v2_model_runner,
     validate_gumbel_sampling,
 )
 
@@ -126,9 +127,7 @@ class DenseVllmModel(model.VllmModel, SupportsMRoPE, SupportsPP):
         # ``engine_model_state_cls()``; every other model keeps the runner's own selection.
         state = getattr(author, "engine_model_state_cls", None)
         if callable(state):
-            from vllm import envs
-
-            if not envs.VLLM_USE_V2_MODEL_RUNNER:
+            if not uses_v2_model_runner(vllm_config):
                 # Model Runner V1 never asks for the state class: the model would run without its host state.
                 raise ValueError(f"MODEL_RUNNER_V2_REQUIRED: {type(author).__name__} names its own engine host state "
                                  "(engine_model_state_cls), which only vLLM Model Runner V2 runs; serve it with "
