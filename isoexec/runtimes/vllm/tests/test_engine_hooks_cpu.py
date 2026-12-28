@@ -12,6 +12,27 @@ from isoexec.compiler.realization.storage import take_host_resident_buffers
 from isoexec.runtimes.vllm.model import _place_host_resident_buffers
 
 
+def test_capture_timer_forwards_legacy_warmup_and_counts_descriptor_only_calls_once():
+    from types import SimpleNamespace
+
+    from isoexec.runtimes.vllm.vllm_patches import _timed_forward_factory
+
+    mode = SimpleNamespace(name="FULL")
+    first = SimpleNamespace(cg_mode=mode, num_tokens=8)
+    second = SimpleNamespace(cg_mode=mode, num_tokens=4)
+    marks = []
+    legacy = _timed_forward_factory(lambda desc, *, warmup: warmup, marks)
+    assert legacy(first, warmup=True) is True
+    assert legacy(first, warmup=False) is False
+    assert [label for label, _ in marks] == ["FULL.8"]
+
+    marks.clear()
+    current = _timed_forward_factory(lambda desc: desc, marks)
+    for desc in (first, first, second):
+        assert current(desc) is desc
+    assert [label for label, _ in marks] == ["FULL.8", "FULL.4"]
+
+
 class Table(nn.Module):
     HOST_RESIDENT_BUFFERS = ("weight",)
 
