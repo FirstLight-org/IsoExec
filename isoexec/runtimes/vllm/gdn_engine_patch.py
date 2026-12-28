@@ -521,6 +521,23 @@ def _layer_index(name: str) -> int:
     return int(match.group(1)) if match else 1 << 30
 
 
+def _mamba_groups(runner) -> list[tuple[int, list[str]]]:
+    """Return Mamba groups with their original block-table indices and local layer names."""
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    groups = []
+    for index, group in enumerate(runner.kv_cache_config.kv_cache_groups):
+        specs = getattr(group, "kv_cache_specs", None)
+        if specs is not None:
+            names = [name for name, spec in specs.items() if isinstance(spec, MambaSpec)]
+            if names:
+                groups.append((index, names))
+        elif isinstance(group.kv_cache_spec, MambaSpec):
+            # Legacy group-level specs identify Mamba groups even on stages with no local layers.
+            groups.append((index, list(group.layer_names)))
+    return groups
+
+
 def _mamba_group_index(runner) -> int:
     """The MambaSpec KV-cache group ``_slot_ids`` reads block ids from: the group holding the canonical
     GDN layer (the first GDN layer this process fetches metadata for, i.e. its lowest-numbered one).
@@ -534,19 +551,12 @@ def _mamba_group_index(runner) -> int:
     """
     if not _MAMBA_GROUP:
         gi = -1
-        try:
-            from vllm.v1.kv_cache_interface import MambaSpec
-
-            mamba = [(j, list(grp.layer_names)) for j, grp in enumerate(runner.kv_cache_config.kv_cache_groups)
-                     if isinstance(grp.kv_cache_spec, MambaSpec)]
-            if mamba:
-                if _GDN_CANON_PREFIX:
-                    owners = [j for j, names in mamba if _GDN_CANON_PREFIX[0] in names]
-                    gi = owners[0] if owners else mamba[0][0]
-                else:
-                    gi = min(mamba, key=lambda item: min(map(_layer_index, item[1]), default=1 << 30))[0]
-        except Exception:  # pragma: no cover - config shape drift fails loud below
-            pass
+        mamba = _mamba_groups(runner)
+        if mamba:
+            if _GDN_CANON_PREFIX:
+                gi = next((j for j, names in mamba if _GDN_CANON_PREFIX[0] in names), mamba[0][0])
+            else:
+                gi = min(mamba, key=lambda item: min(map(_layer_index, item[1]), default=1 << 30))[0]
         _MAMBA_GROUP.append(gi)
     gi = _MAMBA_GROUP[0]
     if gi < 0:
@@ -562,12 +572,15 @@ def _align_block_size(runner) -> int:
     """
     if not _ALIGN_BS:
         bs = 0
-        try:
-            if runner.vllm_config.cache_config.mamba_cache_mode == "align":
-                gi = _mamba_group_index(runner)
-                bs = int(runner.kv_cache_config.kv_cache_groups[gi].kv_cache_spec.block_size)
-        except Exception:  # pragma: no cover - older vLLM without mamba_cache_mode
-            bs = 0
+        cache = runner.vllm_config.cache_config
+        # vLLM 0.35 selects the last token's block whenever prefix caching is enabled.
+        mode = getattr(cache, "mamba_cache_mode", None)
+        aligned = mode == "align" if mode is not None else cache.enable_prefix_caching
+        if aligned:
+            group = runner.kv_cache_config.kv_cache_groups[_mamba_group_index(runner)]
+            bs = int(group.block_size if hasattr(group, "block_size") else group.kv_cache_spec.block_size)
+            if bs <= 0:
+                raise ValueError(f"[isoexec-gdn] invalid align block size: {bs}")
         _ALIGN_BS.append(bs)
     return _ALIGN_BS[0]
 
@@ -613,15 +626,11 @@ def resolve_gdn_groups(runner) -> None:
     global _gdn_groups_resolved
     if _gdn_groups_resolved:
         return
-    _gdn_groups_resolved = True
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    groups = [
-        (j, g) for j, g in enumerate(runner.kv_cache_config.kv_cache_groups) if isinstance(g.kv_cache_spec, MambaSpec)
-    ]
+    groups = _mamba_groups(runner)
     if len(groups) <= 1:
+        _gdn_groups_resolved = True
         return  # one slot-id space by construction; the alias is the identity
-    sizes = [len(g.layer_names) for _, g in groups]
+    sizes = [len(names) for _, names in groups]
     mode = _group_alias_mode()
     if mode == "0":
         raise RuntimeError(
@@ -633,8 +642,9 @@ def resolve_gdn_groups(runner) -> None:
             "1) to run with the alias."
         )
     gi = _mamba_group_index(runner)
-    gi_names = list(runner.kv_cache_config.kv_cache_groups[gi].layer_names)
+    gi_names = dict(groups)[gi]
     if not gdn_alias_active():
+        _gdn_groups_resolved = True
         try:
             os.write(
                 1,
@@ -647,7 +657,6 @@ def resolve_gdn_groups(runner) -> None:
         return
     canon = _GDN_CANON_PREFIX[0] if _GDN_CANON_PREFIX else gi_names[0]
     if _GDN_CANON_PREFIX and canon not in gi_names:
-        _gdn_groups_resolved = False  # refuse every step, not only the first
         raise RuntimeError(
             f"[isoexec-gdn] the canonical GDN layer {canon!r} (first metadata fetch of the "
             f"process) is NOT in the driver's slot-id source group {gi} ({gi_names[:3]}...). The "
@@ -655,6 +664,7 @@ def resolve_gdn_groups(runner) -> None:
             "disagreement the alias exists to remove. vLLM's grouping/order changed; fix "
             "_mamba_group_index / the canonical registration together."
         )
+    _gdn_groups_resolved = True
     try:
         os.write(
             1,

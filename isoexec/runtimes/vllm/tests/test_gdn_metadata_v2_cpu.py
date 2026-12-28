@@ -128,6 +128,40 @@ def test_slot_ids_come_from_the_group_of_the_stages_first_gdn_layer(slot_source,
     assert slot_source._slot_ids(runner, None, 2, [0, 0]).tolist() == [100 * group, 100 * group + 1]
 
 
+@pytest.mark.parametrize("per_layer", [False, True])
+@pytest.mark.parametrize("aligned", [False, True])
+def test_slot_ids_follow_cache_layout_across_block_boundary(slot_source, per_layer, aligned):
+    import numpy as np
+
+    runner = _hybrid_runner(6, 12)
+    groups = runner.kv_cache_config.kv_cache_groups
+    if per_layer:
+        for i, group in enumerate(groups):
+            specs = dict.fromkeys(group.layer_names, group.kv_cache_spec)
+            groups[i] = SimpleNamespace(kv_cache_specs=specs, block_size=4096)
+        groups[1].kv_cache_specs["body.layers.0.attn"] = object()
+        groups[2].kv_cache_specs.clear()
+        runner.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=aligned)
+    else:
+        runner.vllm_config.cache_config.mamba_cache_mode = "align" if aligned else "none"
+
+    batch = runner.input_batch
+    batch.req_ids = ["a", "b"]
+    batch.block_table.block_tables[3].block_table.np = np.array([[300, 400], [301, 401]])
+    scheduled = SimpleNamespace(num_scheduled_tokens={"a": 1, "b": 1})
+    slot_source.resolve_gdn_groups(runner)
+    slots = slot_source._slot_ids(runner, scheduled, 2, [4095, 4096])
+    assert slots.tolist() == [300, 401 if aligned else 301]
+
+
+def test_legacy_empty_groups_still_trigger_multi_group_guard(slot_source, monkeypatch):
+    runner = _hybrid_runner(6, 7)  # Only group 3 has a local GDN layer.
+    assert slot_source._mamba_group_index(runner) == 3
+    monkeypatch.setenv("ISOEXEC_GDN_GROUP_ALIAS", "0")
+    with pytest.raises(RuntimeError, match="3 KV-cache groups"):
+        slot_source.resolve_gdn_groups(runner)
+
+
 def test_layers_order_by_number_not_by_name(slot_source):
     runner = _hybrid_runner(6, 12)  # groups 1-3 hold layers [8], [9] and [6, 10]
     groups = runner.kv_cache_config.kv_cache_groups
