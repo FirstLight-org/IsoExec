@@ -308,6 +308,17 @@ def _specialization(value):
     return ("ptr", value.dtype, value.data_ptr() % 16 == 0)
 
 
+@pytest.mark.parametrize("with_bias_and_mapping", [False, True])
+def test_gumbel_warmup_matches_optional_kernel_inputs(monkeypatch, with_bias_and_mapping):
+    from vllm.v1.worker.gpu.sample import gumbel
+
+    optional = {"logits_cache_row_mapping_ptr": None, "bias_ptr": None, "bias_stride": 0, "HAS_BIAS": False}
+    names = list(optional) if with_bias_and_mapping else []
+    monkeypatch.setattr(gumbel, "_gumbel_sample_kernel", SimpleNamespace(arg_names=names))
+    case, = patches._v2_gumbel_warmup_inputs(1024, (1024,), False)
+    assert {key: case[key] for key in optional if key in case} == (optional if with_bias_and_mapping else {})
+
+
 @pytest.mark.parametrize("fp64", [False, True])
 def test_gumbel_warmup_is_the_launch_v2s_sampler_makes(monkeypatch, fp64):
     """Each launch ``Sampler._sample_random`` makes on a handed-back step (FP32 rows of the head's padded stride, or
@@ -321,6 +332,8 @@ def test_gumbel_warmup_is_the_launch_v2s_sampler_makes(monkeypatch, fp64):
     # vLLM's TritonPlaceholder leaves the Python function undecorated on CPU hosts.
     kernel = gumbel._gumbel_sample_kernel
     names = list(inspect.signature(kernel).parameters) if inspect.isfunction(kernel) else kernel.arg_names
+    cases = [{k: _specialization(v) for k, v in case.items() if k != "grid"}
+             for case in patches._v2_gumbel_warmup_inputs(vocab, (padded, vocab), fp64)]
     launches = _Launches()
     monkeypatch.setattr(gumbel, "_gumbel_sample_kernel", launches)
     states = SimpleNamespace(temperature=SimpleNamespace(gpu=torch.ones(SLOTS)),
@@ -331,8 +344,6 @@ def test_gumbel_warmup_is_the_launch_v2s_sampler_makes(monkeypatch, fp64):
     for logits in (torch.zeros(3, padded)[:, :vocab], torch.zeros(3, vocab)):
         Sampler._sample_random(v2, logits, rows, rows.numpy(), pos, None, None, False, False)
 
-    cases = [{k: _specialization(v) for k, v in case.items() if k != "grid"}
-             for case in patches._v2_gumbel_warmup_inputs(vocab, (padded, vocab), fp64)]
     assert len(launches.calls) == 2 and len(cases) == 2
     for args, kwargs in launches.calls:
         launch = {name: _specialization(v) for name, v in {**dict(zip(names, args)), **kwargs}.items()}

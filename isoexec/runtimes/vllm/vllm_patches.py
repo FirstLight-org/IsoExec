@@ -1032,10 +1032,17 @@ def _v2_gumbel_warmup_inputs(vocab_size: int, logits_strides: tuple[int, ...], u
     The rows are FP32: an IsoExec head returns FP32 logits, and a processed row is V2's FP32 copy. The sampler
     applies temperature before the draw and passes no draft-logits cache; ``gumbel_sample`` fixes 1024-column blocks.
     """
+    import inspect
+
     import torch
     from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
     from vllm.triton_utils import triton
+    from vllm.v1.worker.gpu.sample.gumbel import _gumbel_sample_kernel as kernel
 
+    # Newer vLLM kernels require explicit inputs even without draft-cache remapping or bias.
+    names = inspect.signature(kernel).parameters if inspect.isfunction(kernel) else kernel.arg_names
+    optional = {"logits_cache_row_mapping_ptr": None, "bias_ptr": None, "bias_stride": 0, "HAS_BIAS": False}
+    extra = {name: value for name, value in optional.items() if name in names}
     block = 1024
     blocks = triton.cdiv(vocab_size, block)
     return [dict(
@@ -1062,6 +1069,7 @@ def _v2_gumbel_warmup_inputs(vocab_size: int, logits_strides: tuple[int, ...], u
         APPLY_TEMPERATURE=False,
         USE_FP64=use_fp64,
         PER_TOKEN_COL=False,
+        **extra,
     ) for stride in dict.fromkeys(logits_strides)]
 
 
