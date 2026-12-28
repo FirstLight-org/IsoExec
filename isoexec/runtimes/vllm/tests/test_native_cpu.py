@@ -96,6 +96,7 @@ def test_native_registration_kwargs_queries_construction_and_loading(
     assert kwargs["enforce_eager"] and kwargs["dtype"] == "bfloat16"
     assert kwargs["compilation_config"]["mode"] == 0 and kwargs["compilation_config"]["cudagraph_mode"] == "NONE"
     assert kwargs["attention_backend"] == "CUSTOM" and kwargs["mamba_ssm_cache_dtype"] == "float32"
+    assert "disable_cascade_attn" not in kwargs
     assert kwargs["hf_overrides"] == {"keep": True, "architectures": [registration.NATIVE_ARCH]}
     assert kwargs["additional_config"]["keep"]
     if exact_file:
