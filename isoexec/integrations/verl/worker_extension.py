@@ -19,6 +19,8 @@ from typing import Any
 
 import torch
 
+from isoexec.runtimes.vllm.validation import uses_v2_model_runner
+
 from ._compat import verl_module
 
 vLLMColocateWorkerExtension = verl_module("vllm_utils").vLLMColocateWorkerExtension
@@ -93,7 +95,7 @@ class IsoExecWorkerExtension(vLLMColocateWorkerExtension):
             **worker_identity(self),
             "runner_class": f"{type(runner).__module__}.{type(runner).__qualname__}",
             "model_class": f"{type(runner.get_model()).__module__}.{type(runner.get_model()).__qualname__}",
-            "use_v2_model_runner": bool(getattr(runner.vllm_config, "use_v2_model_runner", False)),
+            "use_v2_model_runner": uses_v2_model_runner(runner.vllm_config),
             "isoexec_file": os.path.abspath(isoexec.__file__),
             "vllm_file": os.path.abspath(vllm.__file__),
             "vllm_version": vllm.__version__,

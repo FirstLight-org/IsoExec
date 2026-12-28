@@ -56,6 +56,7 @@ from ._binding import (
 )
 from ._definition import _split_body_and_head
 from ._inputs import engine_inputs, engine_sequence_context, select_sequence_metadata
+from .validation import uses_v2_model_runner
 from .weights_sleep import weights_subpool
 
 if TYPE_CHECKING:
@@ -100,7 +101,7 @@ def _require_breakable_piecewise(vllm_config: VllmConfig, mode: str) -> None:
 
     if not envs.VLLM_USE_BREAKABLE_CUDAGRAPH:
         raise ValueError(f"VllmModel cudagraph_mode={mode} requires VLLM_USE_BREAKABLE_CUDAGRAPH=1")
-    if not getattr(vllm_config, "use_v2_model_runner", False):
+    if not uses_v2_model_runner(vllm_config):
         raise ValueError(f"VllmModel cudagraph_mode={mode} requires Model Runner V2 (VLLM_USE_V2_MODEL_RUNNER=1)")
 
 

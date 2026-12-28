@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+from importlib import metadata
 from typing import TYPE_CHECKING, Any, Mapping
 
 import torch
+from packaging.version import Version
 
 from isoexec.checks import Refusal
 from isoexec.ops.attention.spec import KV_DTYPE
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+
+def uses_v2_model_runner(vllm_config: VllmConfig) -> bool:
+    # vLLM 0.34 removed the runner selector when GPU Model Runner V2 became mandatory.
+    selected = getattr(vllm_config, "use_v2_model_runner", None)
+    if selected is not None:
+        return bool(selected)
+    return Version(metadata.version("vllm")) >= Version("0.34.0")
 
 
 def validate_gumbel_sampling(use_fp64_gumbel: bool) -> None:
