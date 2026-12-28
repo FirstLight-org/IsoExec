@@ -163,7 +163,7 @@ def register_native(source: ModelSource, raw_config: Mapping[str, Any], *, check
                   load_format="auto", dtype="bfloat16", enforce_eager=cudagraph_mode == "NONE",
                   compilation_config=compilation,
                   attention_backend="CUSTOM", logprobs_mode="raw_logprobs",
-                  disable_cascade_attn=True, mamba_ssm_cache_dtype="float32")
+                  mamba_ssm_cache_dtype="float32")
     if enable_chunked_prefill:
         # The caller's explicit opt-in (the private-pool resume, ISOEXEC_GDN_CHUNKED_PREFILL): the engine
         # gate (gdn_engine_patch.assert_engine_args_compatible) admits or refuses it.
