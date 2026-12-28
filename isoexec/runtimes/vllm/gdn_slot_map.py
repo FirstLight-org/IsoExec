@@ -14,6 +14,7 @@ def wrap_cache_initialization(initialize):
         kv_cache_config,
         is_profiling=False,
         kv_cache_allocation_context=None,
+        **kwargs,
     ):
         if not is_profiling:
             from ...ops.gdn import CPR_LAYERS
@@ -45,6 +46,7 @@ def wrap_cache_initialization(initialize):
             kv_cache_config,
             is_profiling=is_profiling,
             kv_cache_allocation_context=kv_cache_allocation_context,
+            **kwargs,
         )
 
     return wrapped

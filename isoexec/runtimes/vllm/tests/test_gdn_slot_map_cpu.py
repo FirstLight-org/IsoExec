@@ -98,6 +98,20 @@ def test_original_cache_init_observes_final_map_profiling_does_not_freeze(monkey
     assert len(calls) == 2
 
 
+def test_cache_init_forwards_extensible_to_vllm(monkeypatch):
+    from isoexec.ops import gdn
+
+    monkeypatch.setattr(gdn, "CPR_LAYERS", [])
+
+    def initialize(runner, config, is_profiling=False, kv_cache_allocation_context=None, *, extensible=False):
+        runner.extensible_kv_cache = config if extensible else None
+
+    runner = SimpleNamespace()
+    config = SimpleNamespace(num_blocks=12)
+    wrap_cache_initialization(initialize)(runner, config, extensible=True)
+    assert runner.extensible_kv_cache is config
+
+
 def test_last_live_block_cannot_alias_positive_padding(monkeypatch):
     _, pool = make_pool(monkeypatch)
     pool.finalize_slot_map(17)
