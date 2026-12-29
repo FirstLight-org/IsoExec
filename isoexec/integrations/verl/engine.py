@@ -267,12 +267,15 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         from isoexec.runtimes.megatron.optimizer import finish_native_optimizer_step
 
         from .collector import collect
+        from .full_distribution import full_rows_enabled
 
         # One digest per weight version: the weights change only here (native checkpoint restore is refused
         # above), so the previous update's "after" IS this update's "before". ISOEXEC_OPTIMIZER_DIGEST_BEFORE=1
         # re-digests anyway (catches an out-of-band write between updates).
         reused = self._isoexec_last_digest is not None and os.environ.get(DIGEST_BEFORE_ENV, "0") != "1"
-        before = self._isoexec_last_digest if reused else parameter_fingerprint(self.module)
+        audit = full_rows_enabled()
+        if audit:
+            before = self._isoexec_last_digest if reused else parameter_fingerprint(self.module)
         # Return the backward's cached activation blocks to the device before every step: NCCL allocates its
         # communicator buffers (first grad-norm all-reduce) through cuMem, outside PyTorch's cache, and the
         # step's own allocations otherwise compete with the backward's cached blocks.
@@ -285,6 +288,8 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         if not torch.isfinite(torch.tensor(grad)):
             raise Refusal(f"IsoExec verl engine: non-finite gradient norm {grad}")
         self._isoexec_optimizer_steps += 1
+        if not audit:
+            return grad_norm
         after = parameter_fingerprint(self.module)
         self._isoexec_last_digest = after
         collect("receipt", {

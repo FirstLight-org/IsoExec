@@ -230,8 +230,7 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
             sampling_params["flat_logprobs"] = False
         else:
             sampling_params["logprobs"] = 0
-        # verl names each sample stably (extra_args["verl_sample_key"], sent under deterministic batch order,
-        # which isoexec.enable implies). Forward it as extra_args["isoexec_request_key"], for a sampler that
+        # Forward an optional stable sample ID as extra_args["isoexec_request_key"], for a sampler that
         # seeds each request by its key. No sampler here reads it yet, so it does not affect the sampled tokens.
         extra_args = sampling_params.get("extra_args") or {}
         if "verl_sample_key" in extra_args and "isoexec_request_key" not in extra_args:

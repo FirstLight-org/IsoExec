@@ -40,14 +40,16 @@ def _trainer_config(vllm):
     })
 
 
-@pytest.mark.parametrize("validator", ["validate_trainer_config", "validate_multistep_trainer_config"])
+@pytest.mark.parametrize("qualification", [False, True])
 @pytest.mark.parametrize("key", ["prefill_context_parallel_size", "decode_context_parallel_size"])
-def test_trainer_validators_refuse_engine_context_parallelism_before_workers(validator, key):
-    from isoexec.integrations.verl import trainer
+def test_trainer_validators_refuse_engine_context_parallelism_before_workers(qualification, key):
+    from isoexec.integrations.verl.qualification import validate_qualification
+    from isoexec.integrations.verl.trainer import validate_trainer_config
 
-    getattr(trainer, validator)(_trainer_config({}))
+    validator = validate_qualification if qualification else validate_trainer_config
+    validator(_trainer_config({}))
     with pytest.raises(Refusal, match="use trainer CP with an engine without CP"):
-        getattr(trainer, validator)(_trainer_config({key: 2}))
+        validator(_trainer_config({key: 2}))
 
 
 @pytest.mark.parametrize("cp", [2, 4, 8])
@@ -55,8 +57,8 @@ def test_trainer_context_parallelism_with_an_engine_without_cp_is_admitted(cp):
     from isoexec.integrations.verl.engine import validate_engine_config
     from isoexec.integrations.verl.rollout import validate_rollout_config
     from isoexec.integrations.verl.tests.test_verl_engine_config_cpu import _engine_config, _model_config
-    from isoexec.integrations.verl.trainer import validate_multistep_trainer_config
+    from isoexec.integrations.verl.trainer import validate_trainer_config
 
     validate_engine_config(_engine_config(context_parallel_size=cp), _model_config())
     validate_rollout_config(_rollout())
-    validate_multistep_trainer_config(_trainer_config({}))
+    validate_trainer_config(_trainer_config({}))

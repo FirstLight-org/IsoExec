@@ -7,59 +7,6 @@ from isoexec.checks import Refusal
 from isoexec.integrations.verl import config as iso_config
 
 
-@pytest.fixture
-def receipts():
-    return []
-
-
-def _write(events, rank, steps, *, changed=True):
-    events.extend({"event": "optimizer_step", "step": step, "rank": rank, "grad_norm": 0.5,
-                   "changed": changed} for step in steps)
-
-
-@pytest.mark.usefixtures("verl")
-def test_two_updates_per_step_are_counted_per_window(receipts):
-    from isoexec.integrations.verl.trainer import verify_optimizer_steps
-
-    for rank in range(4):
-        _write(receipts, rank, [1, 2, 3, 4])
-    assert verify_optimizer_steps(receipts, 4, 1, 2)["updates"] == 2
-    assert verify_optimizer_steps(receipts, 4, 3, 4)["updates"] == 2
-    with pytest.raises(Refusal):
-        verify_optimizer_steps(receipts, 4, 5, 6)
-
-
-@pytest.mark.usefixtures("verl")
-def test_a_missing_rank_update_is_refused(receipts):
-    from isoexec.integrations.verl.trainer import verify_optimizer_steps
-
-    for rank in range(3):
-        _write(receipts, rank, [1, 2])
-    _write(receipts, 3, [1])
-    with pytest.raises(Refusal):
-        verify_optimizer_steps(receipts, 4, 1, 2)
-
-
-@pytest.mark.usefixtures("verl")
-def test_a_duplicate_receipt_cannot_replace_a_missing_minibatch(receipts):
-    from isoexec.integrations.verl.trainer import verify_optimizer_steps
-
-    _write(receipts, 0, [1, 1])
-    with pytest.raises(Refusal, match="expected updates"):
-        verify_optimizer_steps(receipts, 1, 1, 2)
-
-
-@pytest.mark.usefixtures("verl")
-def test_an_unchanged_minibatch_still_requires_a_change_over_the_step(receipts):
-    from isoexec.integrations.verl.trainer import verify_optimizer_steps
-
-    _write(receipts, 0, [1], changed=False)
-    _write(receipts, 0, [2])
-    assert verify_optimizer_steps(receipts, 1, 1, 2)["updates"] == 2
-    with pytest.raises(Refusal, match="no parameter change"):
-        verify_optimizer_steps(receipts, 1, 1, 1)
-
-
 def _base_config(**isoexec):
     return OmegaConf.create({
         "model_engine": "megatron",
@@ -86,20 +33,23 @@ def test_collector_isolates_replicas_and_retires_completed_updates():
     assert len(collector.get_acks(1)) == 2
 
 
-def test_multi_step_switch_keeps_validation_and_selects_the_multistep_trainer():
-    config = _base_config(multi_step=True)
-    iso_config.apply(config)
-    assert config.trainer.v1.trainer_mode == iso_config.MULTI_STEP_TRAINER_MODE
-    assert config.trainer.val_before_train is True
-    assert OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS") is None
-
-
-def test_explicit_single_step_selects_one_update_qualification():
+def test_one_step_keeps_validation_and_sampled_scoring():
     config = _base_config()
     config.trainer.total_training_steps = 1
     iso_config.apply(config)
     assert config.trainer.v1.trainer_mode == iso_config.TRAINER_MODE
-    assert config.trainer.val_before_train is False
+    assert config.trainer.val_before_train is True
+    assert OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS") is None
+
+
+def test_qualification_requires_explicit_trainer_selection():
+    config = _base_config()
+    config.trainer.total_training_steps = 1
+    config.trainer.v1.trainer_mode = iso_config.QUALIFICATION_MODE
+    iso_config.apply(config)
+    assert config.trainer.v1.trainer_mode == iso_config.QUALIFICATION_MODE
+    assert "isoexec.integrations.verl.qualification" in config.actor_rollout_ref.model.external_lib
+    assert iso_config.apply(config) == []
     assert config.ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS == "1"
 
 
@@ -109,20 +59,11 @@ def test_normal_training_preserves_the_step_budget_and_validation(steps):
     config.trainer.total_training_steps = steps
     config.trainer.total_epochs = 3
     iso_config.apply(config)
-    assert config.trainer.v1.trainer_mode == iso_config.MULTI_STEP_TRAINER_MODE
+    assert config.trainer.v1.trainer_mode == iso_config.TRAINER_MODE
     assert config.trainer.total_training_steps == steps
     assert config.trainer.total_epochs == 3
     assert config.trainer.val_before_train is True
     assert iso_config.apply(config) == []
-
-
-def test_explicit_mode_override_preserves_the_qualification_boundary():
-    config = _base_config(multi_step=True)
-    config.trainer.total_training_steps = 1
-    iso_config.apply(config)
-    assert config.trainer.v1.trainer_mode == iso_config.MULTI_STEP_TRAINER_MODE
-    with pytest.raises(ValueError, match="one-update qualification"):
-        iso_config.apply(_base_config(multi_step=False))
 
 
 @pytest.mark.parametrize("mini,epochs", [(32, 1), (48, 1), (64, 2)])
@@ -132,14 +73,11 @@ def test_one_training_step_with_multiple_actor_updates_uses_regular_training(min
     config.actor_rollout_ref.actor.ppo_mini_batch_size = mini
     config.actor_rollout_ref.actor.ppo_epochs = epochs
     iso_config.apply(config)
-    assert config.trainer.v1.trainer_mode == iso_config.MULTI_STEP_TRAINER_MODE
+    assert config.trainer.v1.trainer_mode == iso_config.TRAINER_MODE
     assert config.trainer.val_before_train is True
     assert config.actor_rollout_ref.actor.ppo_mini_batch_size == mini
     assert config.actor_rollout_ref.actor.ppo_epochs == epochs
     assert iso_config.apply(config) == []
-    config.isoexec.multi_step = False
-    with pytest.raises(ValueError, match="one-update qualification"):
-        iso_config.apply(config)
 
 
 @pytest.mark.parametrize("steps", [0, -1, True, 1.5])
@@ -163,34 +101,34 @@ def _trainer_config(**overrides):
 
 @pytest.mark.usefixtures("verl")
 def test_validator_admits_several_updates_per_step_and_refuses_checkpointing():
-    from isoexec.integrations.verl.trainer import validate_multistep_trainer_config
+    from isoexec.integrations.verl.trainer import validate_trainer_config
 
-    validate_multistep_trainer_config(_trainer_config())
+    validate_trainer_config(_trainer_config())
     with pytest.raises(ValueError):
-        validate_multistep_trainer_config(_trainer_config(trainer={"save_freq": 10}))
-    validate_multistep_trainer_config(_trainer_config(actor_rollout_ref={"actor": {"ppo_mini_batch_size": 48}}))
+        validate_trainer_config(_trainer_config(trainer={"save_freq": 10}))
+    validate_trainer_config(_trainer_config(actor_rollout_ref={"actor": {"ppo_mini_batch_size": 48}}))
 
 
 @pytest.mark.usefixtures("verl")
 @pytest.mark.parametrize("key", ["ppo_mini_batch_size", "ppo_epochs"])
 @pytest.mark.parametrize("invalid", [0, -1, True, 1.5])
 def test_invalid_ppo_sizes_rejected_before_training(key, invalid):
-    from isoexec.integrations.verl.trainer import validate_multistep_trainer_config
+    from isoexec.integrations.verl.trainer import validate_trainer_config
 
     with pytest.raises(ValueError, match=key):
-        validate_multistep_trainer_config(_trainer_config(actor_rollout_ref={"actor": {key: invalid}}))
+        validate_trainer_config(_trainer_config(actor_rollout_ref={"actor": {key: invalid}}))
 
 
 @pytest.mark.usefixtures("verl")
 def test_mismatch_policy_defaults_to_refuse_and_admits_record():
-    from isoexec.integrations.verl.trainer import mismatch_policy, validate_multistep_trainer_config
+    from isoexec.integrations.verl.trainer import mismatch_policy, validate_trainer_config
 
     assert mismatch_policy(_trainer_config()) == "refuse"
     recording = _trainer_config(isoexec={"on_mismatch": "record"})
-    validate_multistep_trainer_config(recording)
+    validate_trainer_config(recording)
     assert mismatch_policy(recording) == "record"
     with pytest.raises(ValueError):
-        validate_multistep_trainer_config(_trainer_config(isoexec={"on_mismatch": "ignore"}))
+        validate_trainer_config(_trainer_config(isoexec={"on_mismatch": "ignore"}))
 
 
 @pytest.mark.usefixtures("verl")
@@ -237,8 +175,8 @@ def test_sampled_agreement_refuses_empty_mask():
     (3, 2, 6, 6, 2),   # Fewer trajectories than requested: count the batch that reached the actor.
     (2, 1, 8, 8, 2),
 ])
-def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
-    receipts, monkeypatch, mini, epochs, rows, padded, updates,
+def test_regular_trainer_syncs_once_even_when_weights_do_not_change(
+    monkeypatch, mini, epochs, rows, padded, updates,
 ):
     from types import SimpleNamespace
     from typing import Any
@@ -258,8 +196,8 @@ def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
                    f"actor_rollout_ref.actor.ppo_mini_batch_size={mini}")
     iso_config.apply(cfg)
     monkeypatch.setattr(trainer, "start_collector", lambda: None)
-    monkeypatch.setattr(trainer, "collect", lambda method, *args: receipts if method == "updates" else None)
-    policy: Any = trainer.IsoExecPPOTrainerSyncMultiStep(config=cfg)
+    monkeypatch.setattr(trainer, "collect", lambda method, *args: None)
+    policy: Any = trainer.IsoExecPPOTrainerSync(config=cfg)
     policy.global_steps, policy.timing_raw = 1, {}
     policy.tokenizer = SimpleNamespace(eos_token_id=0)
     monkeypatch.setattr(tq, "kv_batch_get", lambda **kw: [{}])
@@ -275,7 +213,6 @@ def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
                                     seed=info["seed"] + rank, dataloader_kwargs=info["dataloader_kwargs"])
             steps = [step for step, _ in enumerate(batches, 1)]
             assert len(steps) == updates
-            _write(receipts, rank, steps)
         return {"metrics": {"mfu": [0.]}}
 
     policy.actor_rollout_wg = SimpleNamespace(update_actor=update_actor, _dispatch_info={
@@ -283,7 +220,7 @@ def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
     syncs = []
     policy.checkpoint_manager = SimpleNamespace(update_weights=syncs.append)
     policy._isoexec_summary = {"w0_sync": {"parameter_sha256": {"worker": "before"}}, "w0_compare": {"rows": rows}}
-    monkeypatch.setattr(trainer, "verify_acks", lambda *_: {"parameter_sha256": {"worker": "after"}})
+    monkeypatch.setattr(trainer, "verify_acks", lambda *_: {"parameter_sha256": {"worker": "before"}})
     batch = tq.KVBatchMeta(keys=[f"p{i % 4}_{i // 4}_0" for i in range(rows)], partition_id="train",
                            tags=[{"seq_len": 256} for _ in range(rows)])
     batch = policy._balance_batch(batch, metrics={})
@@ -292,4 +229,4 @@ def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
     policy._update_actor(batch, metrics={})
     policy.on_step_end()
     assert syncs == [1] and policy._isoexec_version == 1
-    assert policy._isoexec_summary["step_complete"]["updates"] == updates
+    assert policy._isoexec_summary["step_complete"]["weight_version"] == 1

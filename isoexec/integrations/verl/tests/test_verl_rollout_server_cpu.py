@@ -129,6 +129,7 @@ def test_full_rows_reach_verl_sampled_extraction_and_the_w0_w1_exchange(tmp_path
     from isoexec.integrations.verl.tests.test_verl_enable_flag_cpu import _compose
 
     settings = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.total_training_steps=1",
+                        "trainer.v1.trainer_mode=isoexec_qualification",
                         "data.train_batch_size=4", "actor_rollout_ref.actor.ppo_mini_batch_size=4")
     config.apply(settings)
     from isoexec.integrations.verl.collector import EvidenceCollector

@@ -52,7 +52,7 @@ class EvidenceCollector:
                 log_receipt({"event": "mismatch", "version": event["version"], **self._comparison_summary()})
         elif event["event"] == "step_complete":
             self.acks.pop(event["weight_version"] - 1, None)
-            self.optimizer = [e for e in self.optimizer if e["step"] > event["updates"]]
+            self.optimizer.clear()
 
     def _comparison_summary(self):
         events = self.comparisons

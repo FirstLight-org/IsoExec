@@ -1,16 +1,4 @@
-"""verl's synchronous PPO trainer with IsoExec's one-update qualification lifecycle.
-
-verl's sync trainer synchronizes W0, generates, rescores, updates once and synchronizes W1, then
-stops: it never generates or rescores with W1. This subclass keeps that native order and adds the
-missing tail, plus host-side gates that read only compact receipts:
-
-    W0 sync -> every inference worker acks -> rollout -> Megatron rescoring compares every row
-    -> coverage gate -> one optimizer update -> W1 sync -> acks -> W1 rollout -> rescoring
-    compares every row -> coverage gate -> stop
-
-Selected with ``trainer.v1.trainer_mode=isoexec_sync`` after ``actor_rollout_ref.model.external_lib``
-imports this module in the task runner.
-"""
+"""Native veRL sync training with IsoExec scoring and weight-sync checks."""
 
 from __future__ import annotations
 
@@ -26,7 +14,7 @@ from isoexec.checks import Refusal
 
 from . import full_distribution as fd
 from .collector import collect, log_receipt, start_collector
-from .config import MULTI_STEP_TRAINER_MODE, TRAINER_MODE
+from .config import TRAINER_MODE
 
 
 def _validate_ppo_sizes(actor: Any) -> None:
@@ -37,36 +25,7 @@ def _validate_ppo_sizes(actor: Any) -> None:
 
 
 def validate_trainer_config(config: Any) -> None:
-    """The one-update qualification lifecycle; anything else is refused before workers start."""
-    trainer, actor = config.trainer, config.actor_rollout_ref.actor
-    rollout = config.actor_rollout_ref.rollout
-    from .rollout import refuse_engine_context_parallel
-
-    refuse_engine_context_parallel(rollout)  # before any worker starts
-    _validate_ppo_sizes(actor)
-    required = {
-        "trainer.total_training_steps": (trainer.total_training_steps, 1),
-        "trainer.val_before_train": (bool(trainer.get("val_before_train", True)), False),
-        "trainer.critic_warmup": (trainer.get("critic_warmup", 0), 0),
-        "actor_rollout_ref.actor.ppo_epochs": (actor.ppo_epochs, 1),
-        "actor_rollout_ref.actor.ppo_mini_batch_size": (actor.ppo_mini_batch_size, config.data.train_batch_size),
-        "actor_rollout_ref.rollout.calculate_log_probs": (bool(rollout.calculate_log_probs), True),
-        "algorithm.rollout_correction.bypass_mode": (
-            bool((config.algorithm.get("rollout_correction") or {}).get("bypass_mode", False)), False),
-        "trainer.v1.sync.parameter_sync_step": (
-            int(((trainer.v1.get("sync") or {}).get("parameter_sync_step", 1))), 1),
-    }
-    for name, (value, expected) in required.items():
-        if value != expected:
-            raise ValueError(f"IsoExec qualification requires {name}={expected!r}, got {value!r}")
-    if trainer.get("test_freq", -1) > 0 or trainer.get("save_freq", -1) > 0:
-        raise ValueError("IsoExec qualification requires trainer.test_freq<=0 and trainer.save_freq<=0")
-    if rollout.n < 1 or config.data.get("gen_batch_size") not in (None, config.data.train_batch_size):
-        raise ValueError("IsoExec qualification requires gen_batch_size == train_batch_size")
-
-
-def validate_multistep_trainer_config(config: Any) -> None:
-    """N training steps of native sync GRPO; every step's rollout is rescored and compared."""
+    """Check the supported sync GRPO contract independently of the training budget."""
     trainer, actor = config.trainer, config.actor_rollout_ref.actor
     rollout = config.actor_rollout_ref.rollout
     from .rollout import refuse_engine_context_parallel
@@ -82,12 +41,12 @@ def validate_multistep_trainer_config(config: Any) -> None:
     }
     for name, (value, expected) in required.items():
         if value != expected:
-            raise ValueError(f"IsoExec multi-step training requires {name}={expected!r}, got {value!r}")
+            raise ValueError(f"IsoExec training requires {name}={expected!r}, got {value!r}")
     if trainer.get("save_freq", -1) > 0:
-        raise ValueError("IsoExec multi-step training requires trainer.save_freq<=0 (checkpointing is not qualified)")
+        raise ValueError("IsoExec training requires trainer.save_freq<=0 (checkpointing is not supported)")
     _validate_ppo_sizes(actor)
     if rollout.n < 1 or config.data.get("gen_batch_size") not in (None, config.data.train_batch_size):
-        raise ValueError("IsoExec multi-step training requires gen_batch_size == train_batch_size")
+        raise ValueError("IsoExec training requires gen_batch_size == train_batch_size")
     mismatch_policy(config)
 
 
@@ -193,70 +152,6 @@ def verify_coverage(root: Path, version: int, comparisons: list[dict[str, Any]])
     return {"samples": samples, "rows": rows, "vocab": sorted({r["shape"][1] for r in published.values()})}
 
 
-def verify_optimizer_steps(updates: list[dict[str, Any]], expected_ranks: int, first: int, last: int) -> dict[str, Any]:
-    """Every trainer rank recorded exactly the native updates ``first..last`` (1-based, inclusive)."""
-    events = [event for event in updates if first <= event["step"] <= last]
-    per_rank: dict[int, list[int]] = defaultdict(list)
-    for event in events:
-        per_rank[event["rank"]].append(event["step"])
-    expected = list(range(first, last + 1))
-    if (not expected or set(per_rank) != set(range(expected_ranks))
-            or any(steps != expected for steps in per_rank.values())):
-        raise Refusal(f"optimizer: expected updates {first}..{last} on each of {expected_ranks} ranks, "
-                      f"found {dict(per_rank)}")
-    # A mini-batch can carry zero advantages. Require a change on every rank over
-    # the training step, then check the synced weights against the prior version.
-    changed = {event["rank"] for event in events if event["changed"]}
-    if changed != set(per_rank):
-        raise Refusal(f"optimizer: no parameter change on ranks {sorted(set(per_rank) - changed)} "
-                      f"across updates {first}..{last}")
-    return {"ranks": len(per_rank), "updates": len(expected),
-            "grad_norm": sorted({event["grad_norm"] for event in events if event["step"] == last})}
-
-
-def verify_optimizer(events: list[dict[str, Any]], expected_ranks: int) -> dict[str, Any]:
-    ranks = {event["rank"] for event in events}
-    if len(events) != expected_ranks or len(ranks) != expected_ranks or any(event["step"] != 1 for event in events):
-        raise Refusal(f"optimizer: expected exactly one native update on each of {expected_ranks} ranks, "
-                      f"found {len(events)} events on {len(ranks)} ranks")
-    if not all(event["changed"] for event in events):
-        raise Refusal("optimizer: a trainer rank's local parameters did not change across the update")
-    return {"ranks": len(ranks), "grad_norm": sorted({event["grad_norm"] for event in events})}
-
-
-def learning_signal(scores, advantages, response_mask, uids) -> dict[str, Any]:
-    """Per-group rewards and advantage size of the batch the one optimizer update consumes.
-
-    GRPO normalizes rewards within each prompt group, so groups with identical rewards contribute
-    zero advantages; with the reference equal to the actor at step 0 the KL term is zero too.
-    """
-    import torch
-
-    mask = response_mask.to(torch.bool)
-    # verl's outcome reward is the sum of the token-level scores (the reward sits on the last token).
-    rewards = scores.to(torch.float32).sum(dim=-1)
-    valid_advantages = advantages.to(torch.float32).masked_select(mask)
-    if not bool(torch.isfinite(rewards).all()) or not bool(torch.isfinite(valid_advantages).all()):
-        raise Refusal("learning_signal: non-finite rewards or advantages before the optimizer update")
-    groups: dict[str, list[float]] = defaultdict(list)
-    for uid, reward in zip(uids, rewards.tolist(), strict=True):
-        groups[str(uid)].append(reward)
-    return {
-        "samples": int(rewards.numel()), "groups": len(groups), "group_rewards": dict(groups),
-        "groups_with_reward_spread": sum(len(set(values)) > 1 for values in groups.values()),
-        "reward_mean": float(rewards.mean()) if rewards.numel() else 0.0,
-        "advantage_abs_max": float(valid_advantages.abs().max()) if valid_advantages.numel() else 0.0,
-    }
-
-
-def batch_learning_signal(padded) -> dict[str, Any]:
-    """learning_signal over a padded TensorDict read back from TransferQueue."""
-    # Read uid as verl's own _compute_advantage does: pop returns the NonTensorStack; indexing returns
-    # its raw LinkedList, which has no tolist().
-    uids = padded.pop("uid").tolist()
-    return learning_signal(padded["rm_scores"], padded["advantages"], padded["response_mask"], uids)
-
-
 def _rollout_keys(batch) -> list[str]:
     """Exclude verl's synthetic padding from rollout counts and reward statistics."""
     return [key for key, tag in zip(batch.keys, batch.tags, strict=True) if not tag.get("is_padding", False)]
@@ -264,14 +159,12 @@ def _rollout_keys(batch) -> list[str]:
 
 @register_trainer(TRAINER_MODE)
 class IsoExecPPOTrainerSync(PPOTrainerSync):
-    """Native sync GRPO plus the W1 rollout, rescoring and receipt gates."""
+    """Leave sampling, advantages and optimizer scheduling to veRL."""
 
     def __init__(self, config):
         from omegaconf import open_dict
 
         validate_trainer_config(config)
-        if not fd.full_rows_enabled():
-            raise Refusal(f"IsoExec qualification requires {fd.FULL_ROWS_ENV}=1 in the Ray job environment")
         # verl chose this class by name; its sync branches (replay buffer, dataloader refill, weight-sync
         # cadence) test trainer_mode == "sync". Present that mode so the native sync paths apply unchanged.
         with open_dict(config):
@@ -309,108 +202,18 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
         self._isoexec_record("w0_sync", verify_acks(0, self._isoexec_expected_workers()))
 
     def _compute_old_log_prob(self, batch, metrics):
+        batch.extra_info["isoexec_weight_version"] = self._isoexec_version
         batch = super()._compute_old_log_prob(batch, metrics)
         version = self._isoexec_version
-        coverage = collect("finish_rows", version)
-        self._isoexec_record(f"w{version}_compare", coverage)
-        metrics[f"isoexec/w{version}_rows_compared"] = coverage["rows"]
-        metrics[f"isoexec/w{version}_samples_compared"] = coverage["samples"]
-        return batch
-
-    def _compute_advantage(self, batch, metrics):
+        if fd.full_rows_enabled():
+            coverage = collect("finish_rows", version)
+            self._isoexec_record(f"w{version}_compare", coverage)
+            metrics[f"isoexec/w{version}_rows_compared"] = coverage["rows"]
+            metrics[f"isoexec/w{version}_samples_compared"] = coverage["samples"]
+            return batch
         import transfer_queue as tq
         from verl import DataProto
 
-        batch = super()._compute_advantage(batch, metrics)
-        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id,
-                               select_fields=["uid", "response_mask", "rm_scores", "advantages"])
-        signal = batch_learning_signal(DataProto(batch=data.to_padded_tensor()).batch)
-        self._isoexec_record("learning_signal", signal)
-        metrics["isoexec/groups_with_reward_spread"] = signal["groups_with_reward_spread"]
-        if signal["advantage_abs_max"] == 0.0:
-            raise Refusal("learning_signal: all advantages selected by response_mask are zero; this qualification "
-                          f"requires a nonzero GRPO advantage before its single update ({signal})")
-        return batch
-
-    def on_step_end(self):
-        world = self._isoexec_expected_workers()
-        optimizer = verify_optimizer(collect("updates"), world)
-        self._isoexec_record("optimizer", optimizer)
-        super().on_step_end()  # W1 sync
-        self._isoexec_version = 1
-        w1 = verify_acks(1, world)
-        w0 = self._isoexec_summary["w0_sync"]
-        unchanged = [name for name, digest in w1["parameter_sha256"].items() if w0["parameter_sha256"].get(name) == digest]
-        if unchanged:
-            raise Refusal(f"weight_sync: inference workers {unchanged} hold the same parameters at W0 and W1")
-        self._isoexec_record("w1_sync", w1)
-        probe_metrics: dict[str, Any] = {}
-        self._isoexec_w1_rollout(probe_metrics)
-        metrics = {
-            "isoexec/optimizer_updates": 1,
-            "isoexec/grad_norm": optimizer["grad_norm"][0],
-            "isoexec/w0_rows_compared": self._isoexec_summary["w0_compare"]["rows"],
-            "isoexec/w1_rows_compared": self._isoexec_summary["w1_compare"]["rows"],
-            "isoexec/inference_workers_acked": world,
-            **{key: value for key, value in probe_metrics.items() if key.startswith("isoexec/")},
-        }
-        self._pending_sync_metrics = {**(getattr(self, "_pending_sync_metrics", None) or {}), **metrics}
-        self._isoexec_record("complete", {"passed": True, "metrics": metrics})
-
-    def _isoexec_w1_rollout(self, metrics: dict[str, Any]) -> None:
-        """Generate once with W1 and rescore it without another training step."""
-        import transfer_queue as tq
-
-        # The sync StreamingDataloader dispatches fresh prompts on demand. Its step k
-        # consumes weights k-1. Keep the trainer at its one completed optimizer step.
-        partition = "train"
-        batch, _, _ = self._sample_replay(
-            global_steps=self.global_steps + 1, partition_id=partition, batch_size=self.config.data.train_batch_size,
-        )
-        try:
-            # The regular sample already closed the rollout profiler for this step.
-            self.checkpoint_manager.sleep_replicas()
-            batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-            batch = self._balance_batch(batch, metrics=metrics)
-            self._compute_old_log_prob(batch, metrics)
-        finally:
-            tq.kv_clear(keys=batch.keys, partition_id=partition)
-
-
-@register_trainer(MULTI_STEP_TRAINER_MODE)
-class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
-    """Native sync GRPO for N steps; each step's W_k rollout is rescored against full rows.
-
-    Per step k (rollout with weight version k-1): rescoring compares every published row, then the
-    native updates run, the W_k sync is acknowledged by every inference worker and must change their
-    parameters. Validation generations publish no rows (nothing rescores them).
-    """
-
-    def __init__(self, config):  # noqa: D107 - same as the parent, with the N-step validator
-        from omegaconf import open_dict
-
-        validate_multistep_trainer_config(config)
-        with open_dict(config):
-            config.trainer.v1.trainer_mode = "sync"
-        self._collector = start_collector()
-        PPOTrainerSync.__init__(self, config=config)
-        if self.trainer_mode != "sync":
-            raise RuntimeError("IsoExec trainer requires verl's native sync trainer mode")
-        self._isoexec_version = 0
-        self._isoexec_summary: dict[str, Any] = {}
-        self._isoexec_updates_per_step = 0
-        self._isoexec_updates_done = 0
-
-    def _compute_old_log_prob(self, batch, metrics):
-        from .full_distribution import full_rows_enabled
-
-        batch.extra_info["isoexec_weight_version"] = self._isoexec_version
-        if full_rows_enabled():  # debug qualification: every FP32 vocabulary row, through the row exchange
-            return super()._compute_old_log_prob(batch, metrics)
-        import transfer_queue as tq
-        from verl import DataProto
-
-        batch = PPOTrainerSync._compute_old_log_prob(self, batch, metrics)
         data = tq.kv_batch_get(keys=_rollout_keys(batch), partition_id=batch.partition_id,
                                select_fields=["old_log_probs", "rollout_log_probs", "response_mask"])
         padded = DataProto(batch=data.to_padded_tensor()).batch
@@ -427,70 +230,30 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
                   flush=True)
         return batch
 
-    def _compute_advantage(self, batch, metrics):
-        import transfer_queue as tq
-        from verl import DataProto
-
-        batch = PPOTrainerSync._compute_advantage(self, batch, metrics)
-        data = tq.kv_batch_get(keys=_rollout_keys(batch), partition_id=batch.partition_id,
-                               select_fields=["uid", "response_mask", "rm_scores", "advantages"])
-        signal = batch_learning_signal(DataProto(batch=data.to_padded_tensor()).batch)
-        signal.pop("group_rewards")
-        self._isoexec_record(f"w{self._isoexec_version}_learning_signal", signal)
-        metrics["isoexec/groups_with_reward_spread"] = signal["groups_with_reward_spread"]
-        return batch
-
-    def _update_actor(self, batch, metrics):
-        # verl pads the trajectories before dispatch. Count the actual global
-        # mini-batches, including padding, and sync weights once per trainer step.
-        actor = self.config.actor_rollout_ref.actor
-        size = actor.ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
-        batches, remainder = divmod(len(batch.keys), size)
-        if not batches or remainder:
-            raise Refusal(f"optimizer: expected complete mini-batches of {size} trajectories after "
-                          f"verl balancing, got {len(batch.keys)}")
-        self._isoexec_updates_per_step = batches * actor.ppo_epochs
-        return super()._update_actor(batch, metrics)
-
     def on_step_end(self):
         world = self._isoexec_expected_workers()
-        first = self._isoexec_updates_done + 1
-        last = self._isoexec_updates_done + self._isoexec_updates_per_step
-        optimizer = verify_optimizer_steps(collect("updates"), world, first, last)
-        self._isoexec_updates_done = last
-        self._isoexec_updates_per_step = 0
         previous = self._isoexec_version
-        PPOTrainerSync.on_step_end(self)  # native W_k sync
+        super().on_step_end()
         self._isoexec_version = previous + 1
         acks = verify_acks(self._isoexec_version, world)
-        before = self._isoexec_summary["w0_sync" if previous == 0 else f"w{previous}_sync"]
-        unchanged = [name for name, digest in acks["parameter_sha256"].items()
-                     if before["parameter_sha256"].get(name) == digest]
-        if unchanged:
-            raise Refusal(f"weight_sync: inference workers {unchanged} hold the same parameters at "
-                          f"W{previous} and W{self._isoexec_version}")
         self._isoexec_record(f"w{self._isoexec_version}_sync", acks)
-        compare = self._isoexec_summary[f"w{previous}_compare"]  # full rows or sampled tokens
+        compare = self._isoexec_summary.pop(f"w{previous}_compare")
+        self._isoexec_summary.pop(f"w{previous}_sync", None)
         self._pending_sync_metrics = {
             **(getattr(self, "_pending_sync_metrics", None) or {}),
             "isoexec/weight_version": self._isoexec_version,
-            "isoexec/optimizer_updates": last,
             "isoexec/rows_compared": compare["rows"],
             "isoexec/samples_compared": compare.get("samples", 0),
             "isoexec/inference_workers_acked": world,
         }
-        self._isoexec_record("step_complete", {"weight_version": self._isoexec_version, "updates": last,
-                                               "grad_norm": optimizer["grad_norm"]})
+        self._isoexec_record("step_complete", {"weight_version": self._isoexec_version})
 
     def on_validate_begin(self):
-        collect("suspend", True, self._isoexec_version)
+        if fd.full_rows_enabled():
+            collect("suspend", True, self._isoexec_version)
         super().on_validate_begin()
 
     def on_validate_end(self):
         super().on_validate_end()
-        if collect("suspend", False, self._isoexec_version):
+        if fd.full_rows_enabled() and collect("suspend", False, self._isoexec_version):
             raise Refusal(f"full_distribution: validation at weight version {self._isoexec_version} published rows")
-
-
-__all__ = ["IsoExecPPOTrainerSync", "IsoExecPPOTrainerSyncMultiStep", "MISMATCH_POLICIES", "MULTI_STEP_TRAINER_MODE", "TRAINER_MODE", "batch_learning_signal", "learning_signal", "validate_trainer_config", "verify_acks",
-           "verify_coverage", "verify_optimizer", "verify_optimizer_steps", "validate_multistep_trainer_config", "mismatch_policy"]

@@ -212,10 +212,11 @@ def test_w1_sync_resamples_and_rescores_without_another_update(monkeypatch, mism
     import ray
     import transfer_queue as tq
 
-    from isoexec.integrations.verl import trainer
+    from isoexec.integrations.verl import qualification, trainer
 
     events = []
-    policy: Any = object.__new__(trainer.IsoExecPPOTrainerSync)
+    monkeypatch.setenv(fd.FULL_ROWS_ENV, "1")
+    policy: Any = object.__new__(qualification.QualificationTrainer)
     policy.config = SimpleNamespace(data=SimpleNamespace(train_batch_size=4),
                                     actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(temperature=0.8)))
     policy.timing_raw = {}
@@ -227,6 +228,7 @@ def test_w1_sync_resamples_and_rescores_without_another_update(monkeypatch, mism
 
     store = EvidenceCollector()
     monkeypatch.setattr(trainer, "collect", lambda method, *args: getattr(store, method)(*args))
+    monkeypatch.setattr(qualification, "collect", trainer.collect)
     root = store._rows_root()
 
     def acknowledge(version, world):
@@ -256,6 +258,7 @@ def test_w1_sync_resamples_and_rescores_without_another_update(monkeypatch, mism
     monkeypatch.setattr(ray, "get", lambda value: value)
     monkeypatch.setattr(tq, "kv_clear", clear)
     monkeypatch.setattr(trainer, "verify_acks", acknowledge)
+    monkeypatch.setattr(qualification, "verify_acks", acknowledge)
     monkeypatch.setattr(trainer.PPOTrainerSync, "_compute_old_log_prob", rescore)
     policy.streaming_dataloader = SimpleNamespace(sample=SimpleNamespace(remote=sample))
     policy._balance_batch = balance
@@ -312,7 +315,8 @@ def test_coverage_refuses_unscored_samples_and_mismatches(root):
 def test_acks_and_optimizer_gates(monkeypatch):
     from isoexec.integrations.verl import trainer
     from isoexec.integrations.verl.schedule import trainer_schedule
-    from isoexec.integrations.verl.trainer import verify_acks, verify_optimizer
+    from isoexec.integrations.verl.qualification import verify_optimizer
+    from isoexec.integrations.verl.trainer import verify_acks
 
     from isoexec.ops.attention.target_batch import schedule_record
 
@@ -409,7 +413,7 @@ def test_receipt_requires_census_from_every_acknowledged_worker(tmp_path, trunca
 
 @pytest.mark.usefixtures("verl")
 def test_learning_signal_reports_groups_without_reward_spread():
-    from isoexec.integrations.verl.trainer import learning_signal
+    from isoexec.integrations.verl.qualification import learning_signal
 
     mask = torch.tensor([[1, 1, 0], [1, 1, 1], [1, 0, 0], [1, 1, 0]])
     flat = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
@@ -430,7 +434,7 @@ def test_learning_signal_reports_groups_without_reward_spread():
 def test_batch_learning_signal_reads_uid_from_a_padded_tensordict():
     from tensordict import NonTensorData, NonTensorStack, TensorDict
 
-    from isoexec.integrations.verl.trainer import batch_learning_signal
+    from isoexec.integrations.verl.qualification import batch_learning_signal
 
     def nested(rows):
         return torch.nested.nested_tensor([torch.tensor(row, dtype=torch.float32) for row in rows], layout=torch.jagged)
