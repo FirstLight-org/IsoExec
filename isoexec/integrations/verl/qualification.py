@@ -164,7 +164,10 @@ class QualificationTrainer(IsoExecPPOTrainerSync):
             # The regular sample already closed the rollout profiler for this step.
             self.checkpoint_manager.sleep_replicas()
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-            batch = self._balance_batch(batch, metrics=metrics)
+            # Current veRL balances inside _compute_old_log_prob; older releases balance once per step.
+            balance = getattr(self, "_balance_batch", None)
+            if balance is not None:
+                batch = balance(batch, metrics=metrics)
             self._compute_old_log_prob(batch, metrics)
         finally:
             tq.kv_clear(keys=batch.keys, partition_id=partition)

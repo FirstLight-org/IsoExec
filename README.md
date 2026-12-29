@@ -55,7 +55,10 @@ it checks the full vocabulary of log-probabilities for every trainable response 
 
 ### verl example
 
-Use the `main` branch of [FirstLight-org/verl](https://github.com/FirstLight-org/verl/tree/main).
+Use a veRL checkout with IsoExec activation, external trainer registration and custom vLLM server
+selection. On upstream veRL with these hooks, use cases 1 and 2; case 3 additionally requires
+vLLM rollout pipeline parallelism. The [FirstLight fork](https://github.com/FirstLight-org/verl/tree/main)
+is another option for the examples.
 Install the extra packages in a separate directory to preserve the managed runtime's package list.
 
 ```bash
@@ -93,6 +96,13 @@ size. Set `PPO_MINI_BATCH_SIZE=2` in the example above for two optimizer updates
 verl pads batches when the prompt count does not divide evenly into mini-batches. The number of
 responses per mini-batch (`ppo_mini_batch_size * rollout.n`) must still divide evenly across the
 actor's data-parallel workers. Use a dataset large enough to fill a training batch.
+
+For an existing synchronous Megatron/vLLM recipe, add only `isoexec.enable=true`. The task runner
+selects the IsoExec package from `model_type` in `actor_rollout_ref.model.path/config.json` and
+shares that configuration with the trainer and rollout workers. The checkpoint must be readable
+by the task runner and workers. For full-vocabulary diagnostics, set `ISOEXEC_VERL_FULL_ROWS=1`
+before launching veRL. An explicit Ray job environment value takes precedence over the driver.
+Qualification always compares full rows; enabling diagnostics alone does not add a rollout.
 
 Leave `TRAINING_STEPS` unset or set it to `null` to let verl calculate the step count from the
 dataloader and `trainer.total_epochs`. A one-step budget runs one ordinary step, without another

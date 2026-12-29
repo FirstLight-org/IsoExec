@@ -15,6 +15,7 @@ from isoexec.checks import Refusal
 from . import full_distribution as fd
 from .collector import collect, log_receipt, start_collector
 from .config import TRAINER_MODE
+from .model import resolve_model
 
 
 def _validate_ppo_sizes(actor: Any) -> None:
@@ -165,11 +166,12 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
         from omegaconf import open_dict
 
         validate_trainer_config(config)
+        model = resolve_model(config.actor_rollout_ref.model.path)
         # verl chose this class by name; its sync branches (replay buffer, dataloader refill, weight-sync
         # cadence) test trainer_mode == "sync". Present that mode so the native sync paths apply unchanged.
         with open_dict(config):
             config.trainer.v1.trainer_mode = "sync"
-        self._collector = start_collector()
+        self._collector = start_collector(model)
         super().__init__(config=config)
         if self.trainer_mode != "sync":
             raise RuntimeError("IsoExec trainer requires verl's native sync trainer mode")

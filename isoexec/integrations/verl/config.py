@@ -156,9 +156,16 @@ def apply(config: Any) -> list[str]:
 
     from isoexec.runtimes.vllm.validation import validate_sampler_kwargs
 
+    from .full_distribution import FULL_ROWS_ENV
+
     validate_sampler_kwargs(OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm"))
-    if config.get("model_engine", "megatron") not in (None, "megatron") and "model_engine" in config:
-        raise ValueError(f"isoexec.enable=true requires model_engine=megatron, got {config.model_engine!r}")
+    for key, expected in (("model_engine", "megatron"), ("actor_rollout_ref.actor.strategy", "megatron"),
+                          ("actor_rollout_ref.rollout.name", "vllm"),
+                          ("actor_rollout_ref.rollout.agent.custom_async_server.path", SERVER_PATH),
+                          ("actor_rollout_ref.rollout.agent.custom_async_server.name", SERVER_NAME)):
+        value = OmegaConf.select(config, key)
+        if value is not None and value != expected:
+            raise ValueError(f"isoexec.enable=true requires {key}={expected}, got {value!r}")
     changes = []
     steps = OmegaConf.select(config, "trainer.total_training_steps")
     if steps is not None and (type(steps) is not int or steps < 1):
@@ -168,10 +175,10 @@ def apply(config: Any) -> list[str]:
         raise ValueError(f"IsoExec requires trainer.v1.trainer_mode=sync, got {mode!r}")
     required = dict(REQUIRED)
     required["trainer.v1.trainer_mode"] = QUALIFICATION_MODE if mode == QUALIFICATION_MODE else TRAINER_MODE
-    if mode == QUALIFICATION_MODE:
-        from .full_distribution import FULL_ROWS_ENV
-
-        required[f"ray_kwargs.ray_init.runtime_env.env_vars.{FULL_ROWS_ENV}"] = "1"
+    rows_key = f"ray_kwargs.ray_init.runtime_env.env_vars.{FULL_ROWS_ENV}"
+    rows = OmegaConf.select(config, rows_key, default=os.environ.get(FULL_ROWS_ENV, "0"))
+    full_rows = mode == QUALIFICATION_MODE or rows == "1"
+    required[rows_key] = "1" if full_rows else "0"
     with open_dict(config):
         for key, value in required.items():
             old = OmegaConf.select(config, key, default=None)
@@ -208,7 +215,9 @@ def apply(config: Any) -> list[str]:
         if old is not want:
             OmegaConf.update(config, key, want, force_add=True)
             changes.append(f"{key}: {old!r} -> {want}")
-    print("[ISOEXEC-VERL] isoexec.enable=true set: " + ("; ".join(changes) if changes else "nothing changed"), flush=True)
+    comparison = "full-vocabulary" if full_rows else "sampled-token"
+    print(f"[ISOEXEC-VERL] isoexec.enable=true comparison={comparison}: "
+          + ("; ".join(changes) if changes else "nothing changed"), flush=True)
     return changes
 
 

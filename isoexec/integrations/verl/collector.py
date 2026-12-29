@@ -16,13 +16,19 @@ def log_receipt(event):
 
 
 class EvidenceCollector:
-    def __init__(self):
+    def __init__(self, model=None):
+        self._model = model
         self.schedules = {}
         self.acks = {}
         self.optimizer = []
         self.comparisons = []
         self.suspended = False
         self._scratch = None
+
+    def model(self, path):
+        if not self._model or self._model["path"] != path:
+            raise ValueError(f"Worker checkpoint {path!r} differs from actor_rollout_ref.model.path")
+        return self._model["source"], self._model["config"]
 
     def schedule(self, record):
         key = record["rank"], record["pid"]
@@ -108,11 +114,11 @@ def collector_name():
     return f"verl-{ray.get_runtime_context().get_job_id()}"
 
 
-def start_collector():
+def start_collector(model):
     import ray
 
     actor = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(EvidenceCollector)
-    return actor.options(name=collector_name(), namespace=NAMESPACE).remote()
+    return actor.options(name=collector_name(), namespace=NAMESPACE).remote(model)
 
 
 @lru_cache(maxsize=1)

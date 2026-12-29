@@ -130,11 +130,9 @@ def carry_state_features(config: Any, engine_kwargs: dict) -> None:
 
 
 def expected_workers(config: Any) -> int:
-    """Workers in one replica: verl's TP x DP x PP, times vLLM's prefill context parallel size."""
-    from verl.workers.config.rollout import rollout_context_parallel_size
-
-    return (config.tensor_model_parallel_size * config.data_parallel_size
-            * config.pipeline_model_parallel_size * rollout_context_parallel_size(config))
+    """Engine context parallelism is not supported by the IsoExec rollout."""
+    refuse_engine_context_parallel(config)
+    return config.tensor_model_parallel_size * config.data_parallel_size * config.pipeline_model_parallel_size
 
 
 class _FullVocabularyRows(list[FullVocabularyRow]):
@@ -173,10 +171,10 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
         super()._preprocess_engine_kwargs(engine_kwargs)
         from isoexec.runtimes.vllm.registration import register_native
 
-        from .model import checkpoint_directory, source_config
+        from .model import checkpoint_directory, worker_source
 
         path = str(checkpoint_directory(self.model_config.local_path))
-        source, raw = source_config(path)
+        source, raw = worker_source(self.model_config.path)
         from .full_distribution import full_rows_enabled
 
         required = {"logprobs_mode": "raw_logprobs", **({"max_logprobs": -1} if full_rows_enabled() else {})}
@@ -230,11 +228,6 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
             sampling_params["flat_logprobs"] = False
         else:
             sampling_params["logprobs"] = 0
-        # Forward an optional stable sample ID as extra_args["isoexec_request_key"], for a sampler that
-        # seeds each request by its key. No sampler here reads it yet, so it does not affect the sampled tokens.
-        extra_args = sampling_params.get("extra_args") or {}
-        if "verl_sample_key" in extra_args and "isoexec_request_key" not in extra_args:
-            sampling_params["extra_args"] = {**extra_args, "isoexec_request_key": str(extra_args["verl_sample_key"])}
 
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
         await self._isoexec_require_acks()

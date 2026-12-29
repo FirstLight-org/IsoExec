@@ -18,6 +18,55 @@ def _base_config(**isoexec):
     })
 
 
+def test_checkpoint_resolution_shared_by_both_workers(tmp_path, monkeypatch):
+    from isoexec.integrations.verl import collector, model
+
+    config = tmp_path / "config.json"
+    config.write_text('{"model_type":"qwen3_5","hidden_size":128}')
+    path = str(tmp_path)
+    store = collector.EvidenceCollector(model.resolve_model(path))
+    monkeypatch.setattr(collector, "collect", lambda method, *args: getattr(store, method)(*args))
+    config.unlink()
+    for _ in range(2):
+        source, raw = model.worker_source(path)
+        assert source.package == "isoexec.models.qwen3_5" and raw["hidden_size"] == 128
+    with pytest.raises(ValueError, match="checkpoint"):
+        model.worker_source("different")
+    config.write_text('{"model_type":"unknown"}')
+    with pytest.raises(ValueError, match="unknown"):
+        model.resolve_model(path)
+
+
+def test_full_comparison_is_independent_of_training_budget(monkeypatch, capsys):
+    monkeypatch.setenv("ISOEXEC_VERL_FULL_ROWS", "1")
+    config = _base_config()
+    config.trainer.total_training_steps = 2
+    iso_config.apply(config)
+    assert config.trainer.v1.trainer_mode == iso_config.TRAINER_MODE
+    assert config.trainer.val_before_train is True
+    assert config.ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS == "1"
+    assert "comparison=full-vocabulary" in capsys.readouterr().out
+    assert iso_config.apply(config) == []
+
+
+def test_explicit_ray_environment_overrides_driver(monkeypatch):
+    monkeypatch.setenv("ISOEXEC_VERL_FULL_ROWS", "1")
+    config = _base_config()
+    key = "ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS"
+    OmegaConf.update(config, key, "0", force_add=True)
+    iso_config.apply(config)
+    assert OmegaConf.select(config, key) == "0"
+
+
+def test_conflicting_rollout_is_not_overwritten():
+    config = _base_config()
+    config.actor_rollout_ref.rollout.name = "sglang"
+    with pytest.raises(ValueError, match="rollout.name=vllm"):
+        iso_config.apply(config)
+    assert config.actor_rollout_ref.rollout.name == "sglang"
+    assert config.trainer.v1.trainer_mode == "sync"
+
+
 def test_collector_isolates_replicas_and_retires_completed_updates():
     from isoexec.integrations.verl.collector import EvidenceCollector
 
@@ -33,16 +82,18 @@ def test_collector_isolates_replicas_and_retires_completed_updates():
     assert len(collector.get_acks(1)) == 2
 
 
-def test_one_step_keeps_validation_and_sampled_scoring():
+def test_one_step_keeps_validation_and_sampled_scoring(monkeypatch):
+    monkeypatch.delenv("ISOEXEC_VERL_FULL_ROWS", raising=False)
     config = _base_config()
     config.trainer.total_training_steps = 1
     iso_config.apply(config)
     assert config.trainer.v1.trainer_mode == iso_config.TRAINER_MODE
     assert config.trainer.val_before_train is True
-    assert OmegaConf.select(config, "ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS") is None
+    assert config.ray_kwargs.ray_init.runtime_env.env_vars.ISOEXEC_VERL_FULL_ROWS == "0"
 
 
-def test_qualification_requires_explicit_trainer_selection():
+def test_qualification_requires_explicit_trainer_selection(monkeypatch):
+    monkeypatch.setenv("ISOEXEC_VERL_FULL_ROWS", "0")
     config = _base_config()
     config.trainer.total_training_steps = 1
     config.trainer.v1.trainer_mode = iso_config.QUALIFICATION_MODE
@@ -170,21 +221,9 @@ def test_sampled_agreement_refuses_empty_mask():
 
 
 @pytest.mark.usefixtures("verl")
-@pytest.mark.parametrize("mini, epochs, rows, padded, updates", [
-    (3, 2, 8, 12, 4),  # Four prompts do not divide into groups of three.
-    (3, 2, 6, 6, 2),   # Fewer trajectories than requested: count the batch that reached the actor.
-    (2, 1, 8, 8, 2),
-])
-def test_regular_trainer_syncs_once_even_when_weights_do_not_change(
-    monkeypatch, mini, epochs, rows, padded, updates,
-):
+def test_regular_trainer_syncs_once_even_when_weights_do_not_change(monkeypatch):
     from types import SimpleNamespace
     from typing import Any
-
-    import torch
-    import transfer_queue as tq
-    from tensordict import TensorDict
-    from verl.utils.tensor.tensordict_utils import make_iterator
 
     from isoexec.integrations.verl import trainer
     from isoexec.integrations.verl.tests.test_verl_enable_flag_cpu import _compose
@@ -192,41 +231,18 @@ def test_regular_trainer_syncs_once_even_when_weights_do_not_change(
     cfg = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.n_gpus_per_node=2",
                    "trainer.total_training_steps=2", "algorithm.adv_estimator=grpo", "data.train_batch_size=4",
                    "actor_rollout_ref.rollout.n=2", "actor_rollout_ref.rollout.tensor_model_parallel_size=1",
-                   "actor_rollout_ref.actor.use_dynamic_bsz=true", f"actor_rollout_ref.actor.ppo_epochs={epochs}",
-                   f"actor_rollout_ref.actor.ppo_mini_batch_size={mini}")
+                   "actor_rollout_ref.actor.use_dynamic_bsz=true", "actor_rollout_ref.actor.ppo_epochs=2",
+                   "actor_rollout_ref.actor.ppo_mini_batch_size=2")
     iso_config.apply(cfg)
-    monkeypatch.setattr(trainer, "start_collector", lambda: None)
+    monkeypatch.setattr(trainer, "resolve_model", lambda path: {})
+    monkeypatch.setattr(trainer, "start_collector", lambda model: None)
     monkeypatch.setattr(trainer, "collect", lambda method, *args: None)
     policy: Any = trainer.IsoExecPPOTrainerSync(config=cfg)
     policy.global_steps, policy.timing_raw = 1, {}
-    policy.tokenizer = SimpleNamespace(eos_token_id=0)
-    monkeypatch.setattr(tq, "kv_batch_get", lambda **kw: [{}])
-    monkeypatch.setattr(tq, "kv_batch_put", lambda **kw: None)
-
-    def update_actor(batch):
-        # Replace the worker RPC, using the actual metadata and iterator on each DP shard.
-        info = batch.extra_info
-        assert info["mini_batch_size"] == mini * 2
-        for rank in range(2):
-            shard = TensorDict({"index": torch.arange(len(batch) // 2)}, batch_size=[len(batch) // 2])
-            batches = make_iterator(shard, info["mini_batch_size"] // 2, info["epochs"],
-                                    seed=info["seed"] + rank, dataloader_kwargs=info["dataloader_kwargs"])
-            steps = [step for step, _ in enumerate(batches, 1)]
-            assert len(steps) == updates
-        return {"metrics": {"mfu": [0.]}}
-
-    policy.actor_rollout_wg = SimpleNamespace(update_actor=update_actor, _dispatch_info={
-        "actor": [SimpleNamespace(dp_rank=rank) for rank in range(2)]})
     syncs = []
     policy.checkpoint_manager = SimpleNamespace(update_weights=syncs.append)
-    policy._isoexec_summary = {"w0_sync": {"parameter_sha256": {"worker": "before"}}, "w0_compare": {"rows": rows}}
+    policy._isoexec_summary = {"w0_sync": {"parameter_sha256": {"worker": "before"}}, "w0_compare": {"rows": 8}}
     monkeypatch.setattr(trainer, "verify_acks", lambda *_: {"parameter_sha256": {"worker": "before"}})
-    batch = tq.KVBatchMeta(keys=[f"p{i % 4}_{i // 4}_0" for i in range(rows)], partition_id="train",
-                           tags=[{"seq_len": 256} for _ in range(rows)])
-    batch = policy._balance_batch(batch, metrics={})
-    assert len(batch) == padded and sum(tag.get("is_padding", False) for tag in batch.tags) == padded - rows
-    assert sorted(trainer._rollout_keys(batch)) == sorted(f"p{i % 4}_{i // 4}_0" for i in range(rows))
-    policy._update_actor(batch, metrics={})
     policy.on_step_end()
     assert syncs == [1] and policy._isoexec_version == 1
     assert policy._isoexec_summary["step_complete"]["weight_version"] == 1

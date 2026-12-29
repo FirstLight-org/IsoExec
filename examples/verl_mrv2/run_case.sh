@@ -13,7 +13,7 @@
 #   FIXTURE_DIR     output of make_fixture.py (gsm8k-4.parquet, fixture.json)
 #   RUN_DIR         node-local directory for this attempt (Ray temp and logs)
 #   ATTEMPT_ID      unique attempt name (also the W&B experiment name)
-#   VERL_ROOT       https://github.com/FirstLight-org/verl/tree/main
+#   VERL_ROOT       veRL checkout with the IsoExec integration hooks
 # With --wandb, export WANDB_API_KEY, WANDB_ENTITY and WANDB_PROJECT before launching.
 # vLLM shares each GPU with the resident Megatron trainer (actor + ref). Case 2 left ~27 GiB
 # free on an 80 GiB H100. Both MoE cases reserve 0.25 for the engine.
@@ -77,7 +77,7 @@ else
 fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ISOEXEC_ROOT="$(cd "$HERE/../.." && pwd)"
-: "${VERL_ROOT:?set VERL_ROOT to the FirstLight-org/verl main checkout}"
+: "${VERL_ROOT:?set VERL_ROOT to the veRL checkout with IsoExec support}"
 mkdir -p "$RUN_DIR/ray" "$RUN_DIR/logs"
 
 case "$CASE" in

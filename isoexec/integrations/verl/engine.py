@@ -151,12 +151,12 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         from isoexec.runtimes.megatron.factory import build_model, wrap_ddp_and_optimizer
         from isoexec.runtimes.trainer_installs import install_trainer_process
 
-        from .model import checkpoint_directory, source_config
+        from .model import checkpoint_directory, worker_source
 
         if self.param_dtype != torch.bfloat16:
             raise ValueError("IsoExec verl engine requires bf16 parameters")
         path = str(checkpoint_directory(self.model_config.local_path))
-        source, raw = source_config(path)
+        source, raw = worker_source(self.model_config.path)
         cfg = self.engine_config
         _validate_expert_data_parallel(cfg)
         recompute = cfg.override_transformer_config.get("recompute_granularity") is not None

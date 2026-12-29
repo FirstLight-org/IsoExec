@@ -241,12 +241,8 @@ def test_w1_sync_resamples_and_rescores_without_another_update(monkeypatch, mism
         ref = _publish(root, 1, [1, 2], [3, 4])
         return SimpleNamespace(keys=[ref["key"]], partition_id=partition, extra_info={}), {}, 1
 
-    def balance(batch, metrics):
-        events.append("balance")
-        assert batch.extra_info["temperature"] == 0.8
-        return batch
-
     def rescore(self, batch, metrics):
+        assert batch.extra_info["temperature"] == 0.8
         events.append("rescore")
         _compare_event(store.comparisons, 0, batch.keys[0], 1, [0, 1], (0, 16), bad=0 if mismatch else None)
         return batch
@@ -261,7 +257,7 @@ def test_w1_sync_resamples_and_rescores_without_another_update(monkeypatch, mism
     monkeypatch.setattr(qualification, "verify_acks", acknowledge)
     monkeypatch.setattr(trainer.PPOTrainerSync, "_compute_old_log_prob", rescore)
     policy.streaming_dataloader = SimpleNamespace(sample=SimpleNamespace(remote=sample))
-    policy._balance_batch = balance
+    policy._balance_batch = None
     policy._update_actor = lambda *a, **kw: pytest.fail("W1 must not update the actor")
     policy.on_init_end()
     policy._isoexec_record("w0_compare", {"rows": 3})
@@ -277,7 +273,7 @@ def test_w1_sync_resamples_and_rescores_without_another_update(monkeypatch, mism
         assert metrics["isoexec/optimizer_updates"] == 1 and metrics["isoexec/w1_rows_compared"] == 2
         assert not (root / "rows/v1").exists()
     assert policy.global_steps == 1
-    assert events == ["sync0", "ack0", "sync1", "ack1", "sample", "sleep", "balance", "rescore", "clear"]
+    assert events == ["sync0", "ack0", "sync1", "ack1", "sample", "sleep", "rescore", "clear"]
 
 
 @pytest.mark.usefixtures("verl")
