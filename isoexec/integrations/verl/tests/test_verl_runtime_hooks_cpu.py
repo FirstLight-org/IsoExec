@@ -126,16 +126,15 @@ def test_engine_environment_selects_model_runner_v2():
 
 
 @pytest.mark.usefixtures("verl")
-def test_verl_replica_world_size_counts_prefill_context_parallel_ranks():
-    from verl.workers.config.rollout import rollout_context_parallel_size, rollout_replica_world_size
+def test_verl_replica_counts_only_supported_worker_layouts():
+    from isoexec.checks import Refusal
+    from isoexec.integrations.verl.rollout import expected_workers
 
-    config = SimpleNamespace(tensor_model_parallel_size=1, data_parallel_size=1, pipeline_model_parallel_size=2,
-                             engine_kwargs={"vllm": {"prefill_context_parallel_size": 2,
-                                                      "decode_context_parallel_size": 2}})
-    assert rollout_context_parallel_size(config) == 2
-    assert rollout_replica_world_size(config) == 4
-    config.engine_kwargs = {}
-    assert rollout_replica_world_size(config) == 2
+    config = SimpleNamespace(tensor_model_parallel_size=2, data_parallel_size=2, pipeline_model_parallel_size=1)
+    assert expected_workers(config) == 4
+    config.engine_kwargs = {"vllm": {"prefill_context_parallel_size": 2}}
+    with pytest.raises(Refusal, match="context parallelism"):
+        expected_workers(config)
 
 
 def test_gdn_v2_driver_view_reads_batch_order_host_state():

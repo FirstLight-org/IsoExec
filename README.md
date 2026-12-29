@@ -55,7 +55,10 @@ it checks the full vocabulary of log-probabilities for every trainable response 
 
 ### verl example
 
-Use the `main` branch of [FirstLight-org/verl](https://github.com/FirstLight-org/verl/tree/main).
+Use a veRL checkout with IsoExec activation, external trainer registration and custom vLLM server
+selection. On upstream veRL with these hooks, use cases 1 and 2; case 3 additionally requires
+vLLM rollout pipeline parallelism. The [FirstLight fork](https://github.com/FirstLight-org/verl/tree/main)
+is another option for the examples.
 Install the extra packages in a separate directory to preserve the managed runtime's package list.
 
 ```bash
@@ -82,10 +85,10 @@ export RUN_DIR="$(mktemp -d /tmp/isoexec-verl.XXXXXX)"
 export ATTEMPT_ID="$(basename "$RUN_DIR")"
 DRY_RUN=1 RUN_DIR="$RUN_DIR/check" bash examples/verl_mrv2/run_case.sh
 bash examples/verl_mrv2/run_case.sh
-grep 'step_complete' "$RUN_DIR/evidence/receipts/lifecycle.jsonl"
+grep 'step_complete' "$RUN_DIR/logs/main_ppo.log"
 ```
 
-The dry run prints `"dry_check": "PASS"`. Each training step compares full-vocabulary logprobs
+The dry run prints `"dry_check": "PASS"`. Each training step compares sampled-token logprobs
 before the actor updates and records a `step_complete` event after weight sync.
 
 `TRAIN_BATCH_SIZE` defaults to four prompts. `PPO_MINI_BATCH_SIZE` defaults to the training batch
@@ -94,14 +97,20 @@ verl pads batches when the prompt count does not divide evenly into mini-batches
 responses per mini-batch (`ppo_mini_batch_size * rollout.n`) must still divide evenly across the
 actor's data-parallel workers. Use a dataset large enough to fill a training batch.
 
-Leave `TRAINING_STEPS` unset or set it to `null` to let verl calculate the step count from the
-dataloader and `trainer.total_epochs`. The launcher selects `++isoexec.multi_step=true` for regular
-training. When invoking verl directly, `isoexec.enable=true` also selects this mode automatically
-when `trainer.total_training_steps` is unset or greater than one, or when the mini-batch size differs
-from the training batch size or `ppo_epochs` exceeds one. Give the colocated workers a fresh
-`ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR` for each run.
+For an existing synchronous Megatron/vLLM recipe, add only `isoexec.enable=true`. The task runner
+selects the IsoExec package from `model_type` in `actor_rollout_ref.model.path/config.json` and
+shares that configuration with the trainer and rollout workers. The checkpoint must be readable
+by the task runner and workers. For full-vocabulary diagnostics, set `ISOEXEC_VERL_FULL_ROWS=1`
+before launching veRL. An explicit Ray job environment value takes precedence over the driver.
+Qualification always compares full rows; enabling diagnostics alone does not add a rollout.
 
-For a one-update check, set `TRAINING_STEPS=1` and leave `PPO_MINI_BATCH_SIZE` unset. This selects
+Leave `TRAINING_STEPS` unset or set it to `null` to let verl calculate the step count from the
+dataloader and `trainer.total_epochs`. A one-step budget runs one ordinary step, without another
+rollout. Workers report schedules and weight acknowledgements to a Ray collector. No shared mount is needed.
+Full-vocabulary comparisons transfer rows over Ray and use temporary space on the collector node.
+`collect_receipt.py` reads `[ISOEXEC-VERL-RECEIPT]` events from the launcher's logs.
+
+For a one-update check, set `QUALIFY=1 TRAINING_STEPS=1` and leave `PPO_MINI_BATCH_SIZE` unset. This selects
 `trainer.total_training_steps=1` and adds a second rollout and comparison after the update.
 Run the following command instead of checking `step_complete` and look for `"passed": true`.
 

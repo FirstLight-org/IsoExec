@@ -6,8 +6,7 @@ IsoExec components together, so a run cannot be half IsoExec:
 - ``actor_rollout_ref.model.external_lib`` imports :mod:`isoexec.integrations.verl.register` in the
   task runner and every worker (IsoExec Megatron engine, ``isoexec_sync`` trainer);
 - ``rollout.agent.custom_async_server`` selects the IsoExec vLLM Model Runner V2 server;
-- A single step with one full-batch update defaults to qualification. Other runs use
-  regular training, including when verl derives the step count from the dataloader.
+- Training duration never selects a test or changes validation behavior.
 
 It also sets the settings those components require (raw logprobs, CUDA graphs on,
 recomputed old log probs, no fused kernels). Chunked prefill and prefix caching keep the caller's
@@ -30,7 +29,7 @@ REGISTER = "isoexec.integrations.verl.register"
 SERVER_PATH = "pkg://isoexec.integrations.verl.rollout"
 SERVER_NAME = "IsoExecvLLMHttpServer"
 TRAINER_MODE = "isoexec_sync"
-MULTI_STEP_TRAINER_MODE = "isoexec_sync_multistep"
+QUALIFICATION_MODE = "isoexec_qualification"
 
 #: Required values by dotted key. Every key exists in verl's ppo_trainer config.
 REQUIRED: dict[str, Any] = {
@@ -157,38 +156,29 @@ def apply(config: Any) -> list[str]:
 
     from isoexec.runtimes.vllm.validation import validate_sampler_kwargs
 
+    from .full_distribution import FULL_ROWS_ENV
+
     validate_sampler_kwargs(OmegaConf.select(config, "actor_rollout_ref.rollout.engine_kwargs.vllm"))
-    if config.get("model_engine", "megatron") not in (None, "megatron") and "model_engine" in config:
-        raise ValueError(f"isoexec.enable=true requires model_engine=megatron, got {config.model_engine!r}")
+    for key, expected in (("model_engine", "megatron"), ("actor_rollout_ref.actor.strategy", "megatron"),
+                          ("actor_rollout_ref.rollout.name", "vllm"),
+                          ("actor_rollout_ref.rollout.agent.custom_async_server.path", SERVER_PATH),
+                          ("actor_rollout_ref.rollout.agent.custom_async_server.name", SERVER_NAME)):
+        value = OmegaConf.select(config, key)
+        if value is not None and value != expected:
+            raise ValueError(f"isoexec.enable=true requires {key}={expected}, got {value!r}")
     changes = []
     steps = OmegaConf.select(config, "trainer.total_training_steps")
     if steps is not None and (type(steps) is not int or steps < 1):
         raise ValueError(f"trainer.total_training_steps must be null or a positive integer, got {steps!r}")
-    # A single trainer step can include multiple PPO updates. Only the one-update
-    # case can produce qualification receipts. Leave unset step counts for verl.
-    one_update = (steps == 1
-                  and config.actor_rollout_ref.actor.ppo_mini_batch_size == config.data.train_batch_size
-                  and config.actor_rollout_ref.actor.ppo_epochs == 1)
-    multi_step = OmegaConf.select(config, "isoexec.multi_step", default=not one_update)
-    if type(multi_step) is not bool:
-        raise ValueError(f"isoexec.multi_step must be a boolean, got {multi_step!r}")
-    if not multi_step and not one_update:
-        raise ValueError("isoexec.multi_step=false selects one-update qualification, which requires "
-                         "total_training_steps=1, ppo_epochs=1 and ppo_mini_batch_size=train_batch_size. "
-                         "Omit the override for regular training.")
+    mode = OmegaConf.select(config, "trainer.v1.trainer_mode", default="sync")
+    if mode not in ("sync", TRAINER_MODE, QUALIFICATION_MODE):
+        raise ValueError(f"IsoExec requires trainer.v1.trainer_mode=sync, got {mode!r}")
     required = dict(REQUIRED)
-    if multi_step:
-        # N-step training (trainer.IsoExecPPOTrainerSyncMultiStep) compares every step's rollout and
-        # allows validation, which publishes no rows.
-        required["trainer.v1.trainer_mode"] = MULTI_STEP_TRAINER_MODE
-    else:
-        # The single-update trainer requires complete rows at both W0 and W1. Set the
-        # job environment before Ray starts the trainer, rollout servers and workers.
-        from .full_distribution import FULL_ROWS_ENV
-
-        required["trainer.v1.trainer_mode"] = TRAINER_MODE
-        required["trainer.val_before_train"] = False
-        required[f"ray_kwargs.ray_init.runtime_env.env_vars.{FULL_ROWS_ENV}"] = "1"
+    required["trainer.v1.trainer_mode"] = QUALIFICATION_MODE if mode == QUALIFICATION_MODE else TRAINER_MODE
+    rows_key = f"ray_kwargs.ray_init.runtime_env.env_vars.{FULL_ROWS_ENV}"
+    rows = OmegaConf.select(config, rows_key, default=os.environ.get(FULL_ROWS_ENV, "0"))
+    full_rows = mode == QUALIFICATION_MODE or rows == "1"
+    required[rows_key] = "1" if full_rows else "0"
     with open_dict(config):
         for key, value in required.items():
             old = OmegaConf.select(config, key, default=None)
@@ -199,6 +189,8 @@ def apply(config: Any) -> list[str]:
         libs = OmegaConf.to_container(libs) if OmegaConf.is_config(libs) else libs
         current = [] if libs is None else ([libs] if isinstance(libs, str) else [str(item) for item in libs])
         merged = _external_libs(libs)
+        if mode == QUALIFICATION_MODE and "isoexec.integrations.verl.qualification" not in merged:
+            merged.append("isoexec.integrations.verl.qualification")
         if merged != current:
             OmegaConf.update(config, "actor_rollout_ref.model.external_lib", merged if len(merged) > 1 else merged[0],
                              force_add=True)
@@ -223,9 +215,11 @@ def apply(config: Any) -> list[str]:
         if old is not want:
             OmegaConf.update(config, key, want, force_add=True)
             changes.append(f"{key}: {old!r} -> {want}")
-    print("[ISOEXEC-VERL] isoexec.enable=true set: " + ("; ".join(changes) if changes else "nothing changed"), flush=True)
+    comparison = "full-vocabulary" if full_rows else "sampled-token"
+    print(f"[ISOEXEC-VERL] isoexec.enable=true comparison={comparison}: "
+          + ("; ".join(changes) if changes else "nothing changed"), flush=True)
     return changes
 
 
-__all__ = ["MULTI_STEP_TRAINER_MODE", "REGISTER", "REQUIRED", "SERVER_NAME", "SERVER_PATH", "STATE_FEATURE_KEYS",
+__all__ = ["QUALIFICATION_MODE", "REGISTER", "REQUIRED", "SERVER_NAME", "SERVER_PATH", "STATE_FEATURE_KEYS",
            "TRAINER_MODE", "apply"]

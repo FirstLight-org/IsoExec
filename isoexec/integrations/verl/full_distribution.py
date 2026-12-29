@@ -1,8 +1,8 @@
 """Full-vocabulary row exchange and comparison for the verl integration.
 
-The rollout server and the trainer run on the same node in verl's colocated sync mode. A complete
-FP32 row per response token is about one megabyte, so rows do not travel through verl's batch
-transport. The server writes each request's rows to the run directory under a key derived from
+Only the Ray collector accesses the local row store. A complete FP32 row per response token
+is about one megabyte, so rows do not travel through verl's batch transport.
+The collector writes each request's rows under a key derived from
 the request's own prompt and response token IDs and the weight version that produced them. The
 trainer derives the same key from the token IDs it scores, so a row can only be found by the
 sample that generated it. Rows are compared once and then deleted; only compact receipts remain.
@@ -25,8 +25,6 @@ import torch
 
 from isoexec.checks import Refusal
 
-#: The run directory. It is the integration's existing evidence directory flag.
-ENV_VAR = "ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR"
 KEY_SCHEMA = b"isoexec-verl-full-rows-v1"
 #: Plan acceptance: every compared row has |logsumexp| within this bound on each side.
 LOGSUMEXP_TOLERANCE = 1e-4
@@ -70,22 +68,6 @@ def check_tp_slices(group: Any, device: torch.device) -> Iterator[None]:
         dist.all_gather_object(details, None if error is None else f"{type(error).__name__}: {error}", group=group)
         reasons = "; ".join(f"TP rank {i}: {detail}" for i, detail in enumerate(details) if detail is not None)
         raise Refusal(f"full_distribution: {reasons}") from error
-
-
-#: While this file exists under the run root, the rollout server does not publish rows: the trainer
-#: creates it for validation generations, which no rescoring consumes.
-SUSPEND_ROWS = "rows-suspended"
-
-
-def rows_suspended(root: Path) -> bool:
-    return (root / SUSPEND_ROWS).exists()
-
-
-def run_root() -> Path:
-    root = os.environ.get(ENV_VAR)
-    if not root:
-        raise RowExchangeRefusal(f"{ENV_VAR} must name the run directory for full-row exchange")
-    return Path(root).resolve()
 
 
 def _token_bytes(token_ids: Sequence[int]) -> bytes:
@@ -303,29 +285,17 @@ def compare_slices(trainer_rows: torch.Tensor, engine_rows: torch.Tensor, *, voc
                          max_abs_diff=max_abs)
 
 
-def append_receipt(root: Path, name: str, payload: dict[str, Any]) -> None:
-    """Append one compact JSON line under ``receipts/``; never full rows."""
-    directory = root / "receipts"
-    directory.mkdir(parents=True, exist_ok=True)
-    line = json.dumps({**payload, "wall_time": time.time(), "pid": os.getpid()}, sort_keys=True)
-    with open(directory / name, "a", encoding="utf-8") as handle:
-        handle.write(line + "\n")
-
-
 __all__ = [
-    "ENV_VAR",
     "LOGSUMEXP_TOLERANCE",
     "MIN_DISTINCT_NON_INTEGER",
     "CompareResult",
     "RowExchangeRefusal",
     "RowStats",
-    "append_receipt",
     "check_tp_slices",
     "compare_slices",
     "read_rows",
     "row_stats",
     "rows_path",
-    "run_root",
     "sample_key",
     "write_rows",
 ]

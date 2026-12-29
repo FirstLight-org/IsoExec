@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Regular verl GRPO training by default. Leave TRAINING_STEPS unset or null to
-# derive the step count from the data and epochs. Use 1 with a full mini-batch for qualification.
+# derive the step count from the data and epochs. Only QUALIFY=1 runs the W1 probe.
 #
 # isoexec.enable=true selects IsoExec's engine, vLLM V2 server and trainer (isoexec.integrations.verl.config).
-# Qualification lifecycle (isoexec.integrations.verl.trainer): W0 sync -> worker acks -> rollout ->
+# Qualification lifecycle (isoexec.integrations.verl.qualification): W0 sync -> worker acks -> rollout ->
 # Megatron rescoring compares every complete FP32 row -> one optimizer update -> W1 sync -> acks ->
 # W1 rollout -> rescoring compares every row -> stop. Negative controls are not run.
 #
@@ -11,9 +11,9 @@
 #   CASE            1 | 2 | 3
 #   MODEL_PATH      local snapshot directory of the case's pinned checkpoint
 #   FIXTURE_DIR     output of make_fixture.py (gsm8k-4.parquet, fixture.json)
-#   RUN_DIR         node-local directory for this attempt (rows, receipts, Ray temp, logs)
+#   RUN_DIR         node-local directory for this attempt (Ray temp and logs)
 #   ATTEMPT_ID      unique attempt name (also the W&B experiment name)
-#   VERL_ROOT       https://github.com/FirstLight-org/verl/tree/main
+#   VERL_ROOT       veRL checkout with the IsoExec integration hooks
 # With --wandb, export WANDB_API_KEY, WANDB_ENTITY and WANDB_PROJECT before launching.
 # vLLM shares each GPU with the resident Megatron trainer (actor + ref). Case 2 left ~27 GiB
 # free on an 80 GiB H100. Both MoE cases reserve 0.25 for the engine.
@@ -44,6 +44,14 @@ if ! [[ "$TRAIN_BATCH_SIZE" =~ ^[1-9][0-9]*$ && "$PPO_MINI_BATCH_SIZE" =~ ^[1-9]
   exit 2
 fi
 TRAINING=()
+if [[ "${QUALIFY:-0}" == 1 ]]; then
+  if [[ "${TRAINING_STEPS:-1}" != 1 || "$PPO_MINI_BATCH_SIZE" != "$TRAIN_BATCH_SIZE" ]]; then
+    echo "QUALIFY=1 requires one step and a full mini-batch" >&2
+    exit 2
+  fi
+  TRAINING_STEPS=1
+  TRAINING+=(trainer.v1.trainer_mode=isoexec_qualification)
+fi
 if [[ "${TRAINING_STEPS:-null}" != null ]]; then
   if ! [[ "$TRAINING_STEPS" =~ ^[1-9][0-9]*$ ]]; then
     echo "TRAINING_STEPS must be null or a positive integer" >&2
@@ -51,9 +59,6 @@ if [[ "${TRAINING_STEPS:-null}" != null ]]; then
   fi
   # Allow enough epochs even when the fixture fills only one batch per epoch.
   TRAINING+=("trainer.total_training_steps=$TRAINING_STEPS" "trainer.total_epochs=$TRAINING_STEPS")
-fi
-if [[ "${TRAINING_STEPS:-}" != 1 ]]; then
-  TRAINING+=(++isoexec.multi_step=true)
 fi
 wandb=false
 logging=('trainer.logger=["console"]')
@@ -72,8 +77,8 @@ else
 fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ISOEXEC_ROOT="$(cd "$HERE/../.." && pwd)"
-: "${VERL_ROOT:?set VERL_ROOT to the FirstLight-org/verl main checkout}"
-mkdir -p "$RUN_DIR/evidence" "$RUN_DIR/ray" "$RUN_DIR/logs"
+: "${VERL_ROOT:?set VERL_ROOT to the veRL checkout with IsoExec support}"
+mkdir -p "$RUN_DIR/ray" "$RUN_DIR/logs"
 
 case "$CASE" in
   1) NGPU=1; MODEL_ID=Qwen/Qwen3.5-0.8B; GPU_MEM_DEFAULT=0.35; OPTIM_CPU_OFFLOAD=False; TEMPERATURE=1.0; ROLLOUT_N=5
@@ -91,8 +96,6 @@ esac
 # Native environment: the private Ray instance main_ppo starts, and so every worker, inherits it.
 export CUDA_DEVICE_MAX_CONNECTIONS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$ISOEXEC_ROOT:$VERL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-export ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR="$RUN_DIR/evidence"
-export ISOEXEC_VERL_FULL_ROWS=1
 if [ "${DRY_RUN:-0}" != 1 ]; then
 flags=$(python "$HERE/env.py" --model "$MODEL_PATH")
 eval "$flags"   # IsoExec engine/trainer flags, V2 runner
@@ -183,7 +186,12 @@ python "${ENTRY[@]}" \
   2>&1 | tee "$RUN_DIR/logs/main_ppo.log"
 status=${PIPESTATUS[0]}
 set -e
-mkdir -p "$RUN_DIR/evidence/receipts"
-printf '{"exit_code": %d, "attempt": "%s", "case": %d, "wandb": %s}\n' \
-  "$status" "$ATTEMPT_ID" "$CASE" "$wandb" >"$RUN_DIR/evidence/receipts/terminal.json"
+python - "$status" "$ATTEMPT_ID" "$CASE" "$wandb" >>"$RUN_DIR/logs/main_ppo.log" <<'PY'
+import json
+import sys
+
+_, status, attempt, case, wandb = sys.argv
+event = dict(event="terminal", exit_code=int(status), attempt=attempt, case=int(case), wandb=json.loads(wandb))
+print("\n[ISOEXEC-VERL-RECEIPT] " + json.dumps(event))
+PY
 exit "$status"

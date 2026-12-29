@@ -42,9 +42,24 @@ def source_config(path: str, package: str | None = None) -> tuple[ModelSource, d
     return ModelSource(package=package), raw
 
 
+def resolve_model(path: str) -> dict[str, Any]:
+    """Resolve once in the task runner, before veRL constructs any GPU workers."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("IsoExec requires actor_rollout_ref.model.path to name a checkpoint directory")
+    source, raw = source_config(path)
+    return {"path": path, "source": source.to_dict(), "config": raw}
+
+
+def worker_source(path: str) -> tuple[ModelSource, dict[str, Any]]:
+    from .collector import collect
+
+    source, raw = collect("model", path)
+    return ModelSource.from_dict(source), raw
+
+
 def describe(path: str, package: str | None = None) -> Mapping[str, Any]:
     source, raw = source_config(path, package)
     return {"package": source.package, "model_type": raw.get("model_type"), "path": str(checkpoint_directory(path))}
 
 
-__all__ = ["PACKAGES", "checkpoint_directory", "describe", "source_config"]
+__all__ = ["PACKAGES", "checkpoint_directory", "describe", "resolve_model", "source_config", "worker_source"]

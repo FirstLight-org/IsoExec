@@ -13,48 +13,31 @@ This module imports nothing of verl.
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
 from isoexec.checks import Refusal
 
 
-def trainer_schedule_directory(root: Path) -> Path:
-    return root / "schedules"
-
-
-def record_trainer_schedule(root: Path, rank: int) -> dict[str, Any]:
-    """Write the attention schedule THIS process bound as training worker ``rank``; returns the record.
-
-    One file per (rank, process): a second engine of the same process (the reference policy) rewrites the same
-    bytes, and a process that bound something else can never overwrite or hide another's record."""
+def trainer_schedule(rank: int) -> dict[str, Any]:
+    """Report the schedule bound by this worker, not the task runner."""
     from isoexec.ops.attention.target_batch import schedule_record
 
-    record = {"rank": int(rank), "pid": os.getpid(), "attention_schedule": schedule_record()}
-    directory = trainer_schedule_directory(root)
-    directory.mkdir(parents=True, exist_ok=True)
-    name = f"trainer-rank{int(rank):04d}-pid{os.getpid()}.json"
-    tmp = directory / f".{name}.tmp"
-    tmp.write_text(json.dumps(record, sort_keys=True))
-    os.replace(tmp, directory / name)
-    return record
+    return {"rank": int(rank), "pid": os.getpid(), "attention_schedule": schedule_record()}
 
 
-def require_same_schedules(root: Path, acks: Iterable[Mapping[str, Any]], trainer_ranks: int) -> dict[str, Any]:
+def require_same_schedules(records: list[dict[str, Any]], acks: Iterable[Mapping[str, Any]],
+                           trainer_ranks: int) -> dict[str, Any]:
     """Refuse unless every one of the ``trainer_ranks`` training workers recorded an attention schedule and all of
     them and every engine worker of ``acks`` bound the same one. Returns the schedule they share."""
     from isoexec.ops.attention.target_batch import require_same_schedule
 
-    directory = trainer_schedule_directory(root)
-    records = ([json.loads(path.read_text()) for path in sorted(directory.glob("trainer-rank*.json"))]
-               if directory.exists() else [])
+    records = sorted(records, key=lambda record: (record["rank"], record["pid"]))
     ranks = sorted({record["rank"] for record in records})
-    if len(ranks) != trainer_ranks:
+    if ranks != list(range(trainer_ranks)):
         raise Refusal(f"attention_schedule.missing: {trainer_ranks} training workers compute the trainer forward, "
-                      f"but ranks {ranks} recorded the attention schedule they bound (under {directory})")
+                      f"but ranks {ranks} recorded the attention schedule they bound")
     first = records[0]
     shared, here = first["attention_schedule"], f"training worker rank {first['rank']}"
     for record in records[1:]:
@@ -66,4 +49,4 @@ def require_same_schedules(root: Path, acks: Iterable[Mapping[str, Any]], traine
     return shared
 
 
-__all__ = ["record_trainer_schedule", "require_same_schedules", "trainer_schedule_directory"]
+__all__ = ["trainer_schedule", "require_same_schedules"]

@@ -6,8 +6,7 @@ transport. This server only:
 - selects Model Runner V2 and the IsoExec engine environment before vLLM builds its config;
 - registers the native model (``registration.register_native``) through verl's engine kwargs,
   refusing verl settings that would contradict it instead of overriding them silently;
-- requests complete raw FP32 rows (``logprobs=-1``) and publishes each request's rows to the run
-  directory under its token-derived key (``full_distribution.write_rows``);
+- optionally requests complete raw FP32 rows (``logprobs=-1``) and publishes them to the Ray collector;
 - opens generation for a weight version only after every worker of its replica acknowledged it.
 
 Selected with ``actor_rollout_ref.rollout.agent.custom_async_server`` naming
@@ -17,7 +16,6 @@ Selected with ``actor_rollout_ref.rollout.agent.custom_async_server`` naming
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from typing import Any
 
@@ -26,6 +24,7 @@ import numpy as np
 from isoexec.integrations.full_distribution import FullVocabularyRow
 
 from ._compat import verl_module
+from .collector import collect, collector_name, log_receipt
 
 vLLMHttpServer = verl_module("vllm_async_server").vLLMHttpServer
 
@@ -131,11 +130,9 @@ def carry_state_features(config: Any, engine_kwargs: dict) -> None:
 
 
 def expected_workers(config: Any) -> int:
-    """Workers in one replica: verl's TP x DP x PP, times vLLM's prefill context parallel size."""
-    from verl.workers.config.rollout import rollout_context_parallel_size
-
-    return (config.tensor_model_parallel_size * config.data_parallel_size
-            * config.pipeline_model_parallel_size * rollout_context_parallel_size(config))
+    """Engine context parallelism is not supported by the IsoExec rollout."""
+    refuse_engine_context_parallel(config)
+    return config.tensor_model_parallel_size * config.data_parallel_size * config.pipeline_model_parallel_size
 
 
 class _FullVocabularyRows(list[FullVocabularyRow]):
@@ -174,10 +171,10 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
         super()._preprocess_engine_kwargs(engine_kwargs)
         from isoexec.runtimes.vllm.registration import register_native
 
-        from .model import checkpoint_directory, source_config
+        from .model import checkpoint_directory, worker_source
 
         path = str(checkpoint_directory(self.model_config.local_path))
-        source, raw = source_config(path)
+        source, raw = worker_source(self.model_config.path)
         from .full_distribution import full_rows_enabled
 
         required = {"logprobs_mode": "raw_logprobs", **({"max_logprobs": -1} if full_rows_enabled() else {})}
@@ -194,6 +191,7 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
             raise ValueError(f"IsoExec registration selected {model}, not the rollout checkpoint {path}")
         engine_kwargs.clear()
         engine_kwargs.update(native)
+        engine_kwargs["additional_config"]["isoexec"]["collector_name"] = collector_name()
         from isoexec.ops.gdn import native_state_enabled
 
         if native_state_enabled():
@@ -220,22 +218,16 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
             raise ValueError("IsoExec rollout requires per-token logprobs on every request")
         if sampling_params.get("n", 1) != 1:
             raise ValueError("IsoExec rollout requires n=1 per request")
-        from .full_distribution import full_rows_enabled, rows_suspended, run_root
+        from .full_distribution import full_rows_enabled
 
         # The sampled token's raw logprob only (compared bitwise by the trainer). The full-vocabulary debug
         # mode asks for every row, except during validation, which publishes none and may decode greedily.
-        if full_rows_enabled() and not rows_suspended(run_root()):
+        if full_rows_enabled() and not collect("is_suspended"):
             sampling_params["logprobs"] = -1
             # vLLM's output processor keeps FullVocabularyRow arrays only for list output.
             sampling_params["flat_logprobs"] = False
         else:
             sampling_params["logprobs"] = 0
-        # verl names each sample stably (extra_args["verl_sample_key"], sent under deterministic batch order,
-        # which isoexec.enable implies). Forward it as extra_args["isoexec_request_key"], for a sampler that
-        # seeds each request by its key. No sampler here reads it yet, so it does not affect the sampled tokens.
-        extra_args = sampling_params.get("extra_args") or {}
-        if "verl_sample_key" in extra_args and "isoexec_request_key" not in extra_args:
-            sampling_params["extra_args"] = {**extra_args, "isoexec_request_key": str(extra_args["verl_sample_key"])}
 
     async def generate(self, prompt_ids, sampling_params, request_id, *args, **kwargs):
         await self._isoexec_require_acks()
@@ -262,14 +254,7 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
             self._isoexec_ready_version = version
 
     def _isoexec_check_acks(self, version: int) -> None:
-        from .full_distribution import append_receipt, run_root
-        from .worker_extension import ack_directory
-
-        root = run_root()
-        directory = ack_directory(root, version)
-        prefix = f"replica{self.replica_rank}-"
-        acks = [json.loads(path.read_text()) for path in sorted(directory.glob(f"{prefix}*.json"))] \
-            if directory.exists() else []
+        acks = collect("get_acks", version, self.replica_rank)
         count = expected_workers(self.config)
         ranks = {(ack["dp_rank"], ack["rank"]) for ack in acks}
         if len(acks) != count or len(ranks) != count or any(ack["version"] != version for ack in acks):
@@ -281,19 +266,18 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
         if not all(ack["use_v2_model_runner"] for ack in acks) or any(
                 not runner.startswith("vllm.v1.worker.gpu.model_runner.") for runner in runners):
             raise RuntimeError(f"IsoExec rollout requires vLLM Model Runner V2 on every worker, got {runners}")
-        append_receipt(root, "rollout-gate.jsonl", {
+        log_receipt({
             "event": "generation_opened", "replica_rank": self.replica_rank, "version": version,
             "workers": count, "runner_classes": runners,
-            "parameter_sha256": sorted({ack["parameter_sha256"] for ack in acks}),
         })
 
     def _postprocess_output(self, output, final_res, sampling_params):
         output = super()._postprocess_output(output, final_res, sampling_params)
         if output.stop_reason == "aborted" or not final_res.outputs:
             raise RuntimeError("IsoExec rollout: an aborted request has no complete rows to compare")
-        from .full_distribution import full_rows_enabled, rows_suspended, run_root, write_rows
+        from .full_distribution import full_rows_enabled
 
-        if not full_rows_enabled() or rows_suspended(run_root()):
+        if not full_rows_enabled() or collect("is_suspended"):
             # Validation generation: nothing rescores these requests, so no rows are published.
             return output
         completion = final_res.outputs[0]
@@ -306,8 +290,8 @@ class IsoExecvLLMHttpServer(vLLMHttpServer):
         matrix = np.stack([row._values for row in rows]).astype("<f4", copy=False)
         if any(row.sampled_token_id != token for row, token in zip(rows, token_ids, strict=True)):
             raise RuntimeError("IsoExec rollout: a complete row's sampled token differs from the response token")
-        reference = write_rows(run_root(), version=int(self.global_steps), prompt_ids=list(final_res.prompt_token_ids),
-                               response_ids=token_ids, rows=matrix, request_id=str(final_res.request_id))
+        reference = collect("publish", version=int(self.global_steps), prompt_ids=list(final_res.prompt_token_ids),
+                            response_ids=token_ids, rows=matrix, request_id=str(final_res.request_id))
         output.extra_fields["isoexec_full_rows"] = reference
         return output
 
