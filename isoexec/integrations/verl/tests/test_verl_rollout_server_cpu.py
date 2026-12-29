@@ -131,7 +131,10 @@ def test_full_rows_reach_verl_sampled_extraction_and_the_w0_w1_exchange(tmp_path
     settings = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.total_training_steps=1",
                         "data.train_batch_size=4", "actor_rollout_ref.actor.ppo_mini_batch_size=4")
     config.apply(settings)
-    monkeypatch.setenv(fd.ENV_VAR, str(tmp_path))
+    from isoexec.integrations.verl.collector import EvidenceCollector
+
+    collector = EvidenceCollector()
+    monkeypatch.setattr(rollout, "collect", lambda method, **kw: getattr(collector, method)(**kw))
     monkeypatch.setenv(fd.FULL_ROWS_ENV, settings.ray_kwargs.ray_init.runtime_env.env_vars[fd.FULL_ROWS_ENV])
     server: Any = object.__new__(rollout.IsoExecvLLMHttpServer)
     server.config = OmegaConf.create(dict(max_model_len=128, prompt_length=64, response_length=64,
@@ -158,17 +161,16 @@ def test_full_rows_reach_verl_sampled_extraction_and_the_w0_w1_exchange(tmp_path
         params = {"logprobs": settings.actor_rollout_ref.rollout.calculate_log_probs, "temperature": 1.0}
         output = asyncio.run(server.generate([0], params, f"request{version}"))
         assert output.extra_fields["isoexec_full_rows"]["version"] == version
-        rows = fd.read_rows(tmp_path, version=version, prompt_ids=[0], response_ids=[1])
+        rows = collector.read(version=version, prompt_ids=[0], response_ids=[1])
         assert output.log_probs == [float(rows[0, 1])]
         np.testing.assert_array_equal(rows, np.array([[-1.1, -0.4]], dtype=np.float32))
 
 
-def test_validation_keeps_verls_flat_sampled_logprobs(tmp_path, monkeypatch):
+def test_validation_keeps_verls_flat_sampled_logprobs(monkeypatch):
     from isoexec.integrations.verl import full_distribution as fd, rollout
 
-    monkeypatch.setenv(fd.ENV_VAR, str(tmp_path))
+    monkeypatch.setattr(rollout, "collect", lambda method: method == "is_suspended")
     monkeypatch.setenv(fd.FULL_ROWS_ENV, "1")
-    (tmp_path / fd.SUSPEND_ROWS).touch()
     params = {"logprobs": 0, "flat_logprobs": True}
     server = object.__new__(rollout.IsoExecvLLMHttpServer)
     server._preprocess_sampling_params(params)

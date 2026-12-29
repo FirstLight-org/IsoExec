@@ -15,7 +15,6 @@ imports this module in the task runner.
 from __future__ import annotations
 
 import json
-import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -26,6 +25,7 @@ from verl.trainer.ppo.v1.trainer_sync import PPOTrainerSync
 from isoexec.checks import Refusal
 
 from . import full_distribution as fd
+from .collector import collect, log_receipt, start_collector
 from .config import MULTI_STEP_TRAINER_MODE, TRAINER_MODE
 
 
@@ -124,19 +124,10 @@ def sampled_logprob_agreement(old_log_probs, rollout_log_probs, response_mask) -
             "max_abs_diff": float((trainer - engine).abs().max())}
 
 
-def _jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-
-
-def verify_acks(root: Path, version: int, expected: int, trainer_ranks: int | None = None) -> dict[str, Any]:
+def verify_acks(version: int, expected: int, trainer_ranks: int | None = None) -> dict[str, Any]:
     """Every one of the ``expected`` engine workers acknowledged ``version``, and they and the ``trainer_ranks``
     training workers (default: as many as engine workers, the colocated layout) bound one attention schedule."""
-    from .worker_extension import ack_directory
-
-    directory = ack_directory(root, version)
-    acks = [json.loads(path.read_text()) for path in sorted(directory.glob("*.json"))] if directory.exists() else []
+    acks = collect("get_acks", version)
     identities = {(ack["replica_rank"], ack["dp_rank"], ack["rank"]) for ack in acks}
     if len(acks) != expected or len(identities) != expected or any(ack["version"] != version for ack in acks):
         raise Refusal(f"weight_sync.acks: version {version} has {len(acks)} worker acks, expected {expected}")
@@ -146,12 +137,14 @@ def verify_acks(root: Path, version: int, expected: int, trainer_ranks: int | No
     # other bits and is refused here, at version 0 before the first rollout and again at every later version.
     from .schedule import require_same_schedules
 
-    require_same_schedules(root, acks, expected if trainer_ranks is None else trainer_ranks)
+    require_same_schedules(collect("get_schedules"), acks, expected if trainer_ranks is None else trainer_ranks)
+    fields = ("pid", "version", "tp_rank", "pp_rank", "dp_rank", "pcp_rank", "dcp_rank")
     return {"workers": len(acks), "runner_classes": sorted({ack["runner_class"] for ack in acks}),
+            "acks": [{key: ack[key] for key in fields} for ack in acks],
             "parameter_sha256": {f"r{a['replica_rank']}d{a['dp_rank']}k{a['rank']}": a["parameter_sha256"] for a in acks}}
 
 
-def verify_coverage(root: Path, version: int) -> dict[str, Any]:
+def verify_coverage(root: Path, version: int, comparisons: list[dict[str, Any]]) -> dict[str, Any]:
     """Every published row of ``version`` was compared once per vocabulary slice, and every slice set
     covers the engine vocabulary exactly. Returns compact counts; refuses any gap or mismatch."""
     published: dict[str, dict[str, Any]] = {}
@@ -163,15 +156,14 @@ def verify_coverage(root: Path, version: int) -> dict[str, Any]:
         raise Refusal(f"full_distribution.coverage: no rows were published at version {version}")
     columns: dict[tuple[str, int, int], list[int]] = defaultdict(list)
     vocab: dict[str, int] = {}
-    for path in sorted((root / "receipts").glob("compare-rank*.jsonl")):
-        for event in _jsonl(path):
-            if event.get("event") != "compare" or event["version"] != version:
-                continue
-            if event["first_bad_row"] is not None:
-                raise Refusal(f"full_distribution.bits: rank {event['rank']} recorded a mismatch at version {version}")
-            start, end = event["vocab_slice"]
-            columns[(event["key"], start, end)].extend(event["response_columns"])
-            vocab[event["key"]] = event["engine_vocab"]
+    for event in comparisons:
+        if event["version"] != version:
+            raise Refusal(f"full_distribution.coverage: unexpected comparison version {event['version']}, expected {version}")
+        if event["first_bad_row"] is not None:
+            raise Refusal(f"full_distribution.bits: rank {event['rank']} recorded a mismatch at version {version}")
+        start, end = event["vocab_slice"]
+        columns[(event["key"], start, end)].extend(event["response_columns"])
+        vocab[event["key"]] = event["engine_vocab"]
     compared_keys = {key for key, _, _ in columns}
     if compared_keys != set(published):
         missing, extra = sorted(set(published) - compared_keys), sorted(compared_keys - set(published))
@@ -201,10 +193,9 @@ def verify_coverage(root: Path, version: int) -> dict[str, Any]:
     return {"samples": samples, "rows": rows, "vocab": sorted({r["shape"][1] for r in published.values()})}
 
 
-def verify_optimizer_steps(root: Path, expected_ranks: int, first: int, last: int) -> dict[str, Any]:
+def verify_optimizer_steps(updates: list[dict[str, Any]], expected_ranks: int, first: int, last: int) -> dict[str, Any]:
     """Every trainer rank recorded exactly the native updates ``first..last`` (1-based, inclusive)."""
-    events = [event for path in sorted((root / "receipts").glob("optimizer-rank*.jsonl")) for event in _jsonl(path)
-              if first <= event["step"] <= last]
+    events = [event for event in updates if first <= event["step"] <= last]
     per_rank: dict[int, list[int]] = defaultdict(list)
     for event in events:
         per_rank[event["rank"]].append(event["step"])
@@ -223,8 +214,7 @@ def verify_optimizer_steps(root: Path, expected_ranks: int, first: int, last: in
             "grad_norm": sorted({event["grad_norm"] for event in events if event["step"] == last})}
 
 
-def verify_optimizer(root: Path, expected_ranks: int) -> dict[str, Any]:
-    events = [event for path in sorted((root / "receipts").glob("optimizer-rank*.jsonl")) for event in _jsonl(path)]
+def verify_optimizer(events: list[dict[str, Any]], expected_ranks: int) -> dict[str, Any]:
     ranks = {event["rank"] for event in events}
     if len(events) != expected_ranks or len(ranks) != expected_ranks or any(event["step"] != 1 for event in events):
         raise Refusal(f"optimizer: expected exactly one native update on each of {expected_ranks} ranks, "
@@ -286,15 +276,12 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
         # cadence) test trainer_mode == "sync". Present that mode so the native sync paths apply unchanged.
         with open_dict(config):
             config.trainer.v1.trainer_mode = "sync"
+        self._collector = start_collector()
         super().__init__(config=config)
         if self.trainer_mode != "sync":
             raise RuntimeError("IsoExec trainer requires verl's native sync trainer mode")
         self._isoexec_version = 0
         self._isoexec_summary: dict[str, Any] = {}
-
-    @property
-    def _isoexec_root(self) -> Path:
-        return fd.run_root()
 
     def _isoexec_expected_workers(self) -> int:
         from .rollout import expected_workers
@@ -312,18 +299,20 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
 
     def _isoexec_record(self, name: str, payload: dict[str, Any]) -> None:
         self._isoexec_summary[name] = payload
-        fd.append_receipt(self._isoexec_root, "lifecycle.jsonl", {"event": name, **payload})
+        event = {"event": name, **payload}
+        if name == "step_complete":
+            collect("receipt", event)
+        log_receipt({key: value for key, value in event.items() if key not in ("parameter_sha256", "group_rewards")})
 
     def on_init_end(self):
         super().on_init_end()
-        self._isoexec_record("w0_sync", verify_acks(self._isoexec_root, 0, self._isoexec_expected_workers()))
+        self._isoexec_record("w0_sync", verify_acks(0, self._isoexec_expected_workers()))
 
     def _compute_old_log_prob(self, batch, metrics):
         batch = super()._compute_old_log_prob(batch, metrics)
         version = self._isoexec_version
-        coverage = verify_coverage(self._isoexec_root, version)
+        coverage = collect("finish_rows", version)
         self._isoexec_record(f"w{version}_compare", coverage)
-        shutil.rmtree(self._isoexec_root / "rows" / f"v{version}")
         metrics[f"isoexec/w{version}_rows_compared"] = coverage["rows"]
         metrics[f"isoexec/w{version}_samples_compared"] = coverage["samples"]
         return batch
@@ -344,13 +333,12 @@ class IsoExecPPOTrainerSync(PPOTrainerSync):
         return batch
 
     def on_step_end(self):
-        root = self._isoexec_root
         world = self._isoexec_expected_workers()
-        optimizer = verify_optimizer(root, world)
+        optimizer = verify_optimizer(collect("updates"), world)
         self._isoexec_record("optimizer", optimizer)
         super().on_step_end()  # W1 sync
         self._isoexec_version = 1
-        w1 = verify_acks(root, 1, world)
+        w1 = verify_acks(1, world)
         w0 = self._isoexec_summary["w0_sync"]
         unchanged = [name for name, digest in w1["parameter_sha256"].items() if w0["parameter_sha256"].get(name) == digest]
         if unchanged:
@@ -404,6 +392,7 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
         validate_multistep_trainer_config(config)
         with open_dict(config):
             config.trainer.v1.trainer_mode = "sync"
+        self._collector = start_collector()
         PPOTrainerSync.__init__(self, config=config)
         if self.trainer_mode != "sync":
             raise RuntimeError("IsoExec trainer requires verl's native sync trainer mode")
@@ -464,17 +453,16 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
         return super()._update_actor(batch, metrics)
 
     def on_step_end(self):
-        root = self._isoexec_root
         world = self._isoexec_expected_workers()
         first = self._isoexec_updates_done + 1
         last = self._isoexec_updates_done + self._isoexec_updates_per_step
-        optimizer = verify_optimizer_steps(root, world, first, last)
+        optimizer = verify_optimizer_steps(collect("updates"), world, first, last)
         self._isoexec_updates_done = last
         self._isoexec_updates_per_step = 0
         previous = self._isoexec_version
         PPOTrainerSync.on_step_end(self)  # native W_k sync
         self._isoexec_version = previous + 1
-        acks = verify_acks(root, self._isoexec_version, world)
+        acks = verify_acks(self._isoexec_version, world)
         before = self._isoexec_summary["w0_sync" if previous == 0 else f"w{previous}_sync"]
         unchanged = [name for name, digest in acks["parameter_sha256"].items()
                      if before["parameter_sha256"].get(name) == digest]
@@ -495,15 +483,12 @@ class IsoExecPPOTrainerSyncMultiStep(IsoExecPPOTrainerSync):
                                                "grad_norm": optimizer["grad_norm"]})
 
     def on_validate_begin(self):
-        (self._isoexec_root / fd.SUSPEND_ROWS).parent.mkdir(parents=True, exist_ok=True)
-        (self._isoexec_root / fd.SUSPEND_ROWS).touch()
+        collect("suspend", True, self._isoexec_version)
         super().on_validate_begin()
 
     def on_validate_end(self):
         super().on_validate_end()
-        (self._isoexec_root / fd.SUSPEND_ROWS).unlink(missing_ok=True)
-        stray = self._isoexec_root / "rows" / f"v{self._isoexec_version}"
-        if stray.exists():
+        if collect("suspend", False, self._isoexec_version):
             raise Refusal(f"full_distribution: validation at weight version {self._isoexec_version} published rows")
 
 

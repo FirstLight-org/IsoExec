@@ -4,7 +4,6 @@ computes no attention and its environment is not a party. Needs no verl: fake wo
 
 from __future__ import annotations
 
-import json
 import os
 
 import pytest
@@ -19,12 +18,14 @@ def _other(record: dict) -> dict:
     return {**record, "mla_sm100": {**record["mla_sm100"], "target_batch": 64, "seg_tokens": 5120}}
 
 
-def _trainer(root, rank: int, record: dict | None, pid: int = 1000) -> None:
+@pytest.fixture
+def records():
+    return []
+
+
+def _trainer(records, rank: int, record: dict | None, pid: int = 1000) -> None:
     """A fake training worker of ``rank`` that bound ``record`` (``None``: an entry without one)."""
-    directory = schedule.trainer_schedule_directory(root)
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"trainer-rank{rank:04d}-pid{pid + rank}.json").write_text(
-        json.dumps({"rank": rank, "pid": pid + rank, "attention_schedule": record}))
+    records.append({"rank": rank, "pid": pid + rank, "attention_schedule": record})
 
 
 def _acks(records: list[dict | None]) -> list[dict]:
@@ -32,71 +33,73 @@ def _acks(records: list[dict | None]) -> list[dict]:
             for rank, record in enumerate(records)]
 
 
-def test_a_training_worker_records_the_schedule_it_bound(tmp_path):
-    record = schedule.record_trainer_schedule(tmp_path, 3)
+def test_a_training_worker_records_the_schedule_it_bound():
+    from isoexec.integrations.verl.collector import EvidenceCollector
+
+    collector = EvidenceCollector()
+    record = schedule.trainer_schedule(3)
     assert record == {"rank": 3, "pid": os.getpid(), "attention_schedule": target_batch.schedule_record()}
-    (path,) = schedule.trainer_schedule_directory(tmp_path).glob("*.json")
-    assert path.name == f"trainer-rank0003-pid{os.getpid()}.json" and json.loads(path.read_text()) == record
-    # the reference engine of the same process records the same bytes into the same file
-    schedule.record_trainer_schedule(tmp_path, 3)
-    assert len(list(schedule.trainer_schedule_directory(tmp_path).iterdir())) == 1
+    collector.schedule(record)
+    collector.schedule(schedule.trainer_schedule(3))
+    assert collector.get_schedules() == [record]
 
 
-def test_training_workers_and_engine_workers_that_bound_one_schedule_pass(tmp_path):
+def test_training_workers_and_engine_workers_that_bound_one_schedule_pass(records):
     bound = target_batch.schedule_record()
     for rank in range(2):
-        _trainer(tmp_path, rank, bound)
-    assert schedule.require_same_schedules(tmp_path, _acks([bound, bound]), 2) == bound
+        _trainer(records, rank, bound)
+    assert schedule.require_same_schedules(records, _acks([bound, bound]), 2) == bound
 
 
-def test_the_comparing_process_is_not_a_party(tmp_path, monkeypatch):
+def test_the_comparing_process_is_not_a_party(monkeypatch):
     """Both failures of comparing the task runner's own record: workers and engines that agree with each other
     start whatever this process bound, and a training worker that differs is refused although this process and
     every engine agree."""
     bound = target_batch.schedule_record()
+    valid, split = [], []
     # (i) every computing party bound another declaration than this process: a valid launch
     for rank in range(2):
-        _trainer(tmp_path / "valid", rank, _other(bound))
+        _trainer(valid, rank, _other(bound))
     monkeypatch.setattr(target_batch, "schedule_record", lambda: pytest.fail("the comparing process was read"))
-    assert schedule.require_same_schedules(tmp_path / "valid", _acks([_other(bound)] * 2), 2) == _other(bound)
+    assert schedule.require_same_schedules(valid, _acks([_other(bound)] * 2), 2) == _other(bound)
     # (ii) this process and both engines agree; training worker 1 bound another span
-    _trainer(tmp_path / "split", 0, bound)
-    _trainer(tmp_path / "split", 1, _other(bound))
+    _trainer(split, 0, bound)
+    _trainer(split, 1, _other(bound))
     with pytest.raises(Refusal, match=r"attention_schedule\.mla_sm100\.seg_tokens: training worker rank 0 \d+, "
                                       r"training worker rank 1 \(pid 1001\) 5120"):
-        schedule.require_same_schedules(tmp_path / "split", _acks([bound, bound]), 2)
+        schedule.require_same_schedules(split, _acks([bound, bound]), 2)
 
 
-def test_an_engine_worker_that_differs_from_the_training_workers_is_refused(tmp_path):
+def test_an_engine_worker_that_differs_from_the_training_workers_is_refused(records):
     bound = target_batch.schedule_record()
     for rank in range(2):
-        _trainer(tmp_path, rank, bound)
+        _trainer(records, rank, bound)
     with pytest.raises(Refusal, match=r"attention_schedule\.mla_sm100\.seg_tokens: training worker rank 0 .*"
                                       r"engine worker replica 0 dp 0 rank 1 5120"):
-        schedule.require_same_schedules(tmp_path, _acks([bound, _other(bound)]), 2)
+        schedule.require_same_schedules(records, _acks([bound, _other(bound)]), 2)
     with pytest.raises(Refusal, match=r"attention_schedule\.missing: engine worker replica 0 dp 0 rank 1"):
-        schedule.require_same_schedules(tmp_path, _acks([bound, None]), 2)
+        schedule.require_same_schedules(records, _acks([bound, None]), 2)
 
 
-def test_a_training_worker_that_recorded_nothing_is_refused(tmp_path):
+def test_a_training_worker_that_recorded_nothing_is_refused(records):
     bound = target_batch.schedule_record()
     with pytest.raises(Refusal, match=r"attention_schedule\.missing: 2 training workers .* ranks \[\] recorded"):
-        schedule.require_same_schedules(tmp_path, _acks([bound, bound]), 2)
-    _trainer(tmp_path, 0, bound)
+        schedule.require_same_schedules(records, _acks([bound, bound]), 2)
+    _trainer(records, 0, bound)
     with pytest.raises(Refusal, match=r"attention_schedule\.missing: 2 training workers .* ranks \[0\] recorded"):
-        schedule.require_same_schedules(tmp_path, _acks([bound, bound]), 2)
-    _trainer(tmp_path, 1, None)
+        schedule.require_same_schedules(records, _acks([bound, bound]), 2)
+    _trainer(records, 1, None)
     with pytest.raises(Refusal, match=r"attention_schedule\.missing: training worker rank 1"):
-        schedule.require_same_schedules(tmp_path, _acks([bound, bound]), 2)
+        schedule.require_same_schedules(records, _acks([bound, bound]), 2)
 
 
-def test_a_restarted_training_worker_cannot_hide_what_the_first_process_bound(tmp_path):
+def test_a_restarted_training_worker_cannot_hide_what_the_first_process_bound(records):
     bound = target_batch.schedule_record()
-    _trainer(tmp_path, 0, bound)
-    _trainer(tmp_path, 1, bound)
-    _trainer(tmp_path, 1, _other(bound), pid=2000)  # the same rank, another process, another declaration
+    _trainer(records, 0, bound)
+    _trainer(records, 1, bound)
+    _trainer(records, 1, _other(bound), pid=2000)  # the same rank, another process, another declaration
     with pytest.raises(Refusal, match=r"training worker rank 1 \(pid 2001\) 5120"):
-        schedule.require_same_schedules(tmp_path, _acks([bound, bound]), 2)
+        schedule.require_same_schedules(records, _acks([bound, bound]), 2)
 
 
 # --- the flag reaches every Ray worker the way the other IsoExec flags do (config.apply)

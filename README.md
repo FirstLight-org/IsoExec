@@ -82,7 +82,7 @@ export RUN_DIR="$(mktemp -d /tmp/isoexec-verl.XXXXXX)"
 export ATTEMPT_ID="$(basename "$RUN_DIR")"
 DRY_RUN=1 RUN_DIR="$RUN_DIR/check" bash examples/verl_mrv2/run_case.sh
 bash examples/verl_mrv2/run_case.sh
-grep 'step_complete' "$RUN_DIR/evidence/receipts/lifecycle.jsonl"
+grep 'step_complete' "$RUN_DIR/logs/main_ppo.log"
 ```
 
 The dry run prints `"dry_check": "PASS"`. Each training step compares full-vocabulary logprobs
@@ -98,8 +98,10 @@ Leave `TRAINING_STEPS` unset or set it to `null` to let verl calculate the step 
 dataloader and `trainer.total_epochs`. The launcher selects `++isoexec.multi_step=true` for regular
 training. When invoking verl directly, `isoexec.enable=true` also selects this mode automatically
 when `trainer.total_training_steps` is unset or greater than one, or when the mini-batch size differs
-from the training batch size or `ppo_epochs` exceeds one. Give the colocated workers a fresh
-`ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR` for each run.
+from the training batch size or `ppo_epochs` exceeds one. By default, workers report schedules,
+weight acknowledgements and optimizer updates to a per-run Ray collector. No shared mount is needed.
+Full-vocabulary comparisons transfer rows over Ray and use temporary space on the collector node.
+`collect_receipt.py` reads `[ISOEXEC-VERL-RECEIPT]` events from the launcher's logs.
 
 For a one-update check, set `TRAINING_STEPS=1` and leave `PPO_MINI_BATCH_SIZE` unset. This selects
 `trainer.total_training_steps=1` and adds a second rollout and comparison after the update.

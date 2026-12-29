@@ -11,7 +11,7 @@
 #   CASE            1 | 2 | 3
 #   MODEL_PATH      local snapshot directory of the case's pinned checkpoint
 #   FIXTURE_DIR     output of make_fixture.py (gsm8k-4.parquet, fixture.json)
-#   RUN_DIR         node-local directory for this attempt (rows, receipts, Ray temp, logs)
+#   RUN_DIR         node-local directory for this attempt (Ray temp and logs)
 #   ATTEMPT_ID      unique attempt name (also the W&B experiment name)
 #   VERL_ROOT       https://github.com/FirstLight-org/verl/tree/main
 # With --wandb, export WANDB_API_KEY, WANDB_ENTITY and WANDB_PROJECT before launching.
@@ -73,7 +73,7 @@ fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ISOEXEC_ROOT="$(cd "$HERE/../.." && pwd)"
 : "${VERL_ROOT:?set VERL_ROOT to the FirstLight-org/verl main checkout}"
-mkdir -p "$RUN_DIR/evidence" "$RUN_DIR/ray" "$RUN_DIR/logs"
+mkdir -p "$RUN_DIR/ray" "$RUN_DIR/logs"
 
 case "$CASE" in
   1) NGPU=1; MODEL_ID=Qwen/Qwen3.5-0.8B; GPU_MEM_DEFAULT=0.35; OPTIM_CPU_OFFLOAD=False; TEMPERATURE=1.0; ROLLOUT_N=5
@@ -91,7 +91,6 @@ esac
 # Native environment: the private Ray instance main_ppo starts, and so every worker, inherits it.
 export CUDA_DEVICE_MAX_CONNECTIONS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$ISOEXEC_ROOT:$VERL_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-export ISOEXEC_FULL_DISTRIBUTION_EVIDENCE_DIR="$RUN_DIR/evidence"
 export ISOEXEC_VERL_FULL_ROWS=1
 if [ "${DRY_RUN:-0}" != 1 ]; then
 flags=$(python "$HERE/env.py" --model "$MODEL_PATH")
@@ -183,7 +182,12 @@ python "${ENTRY[@]}" \
   2>&1 | tee "$RUN_DIR/logs/main_ppo.log"
 status=${PIPESTATUS[0]}
 set -e
-mkdir -p "$RUN_DIR/evidence/receipts"
-printf '{"exit_code": %d, "attempt": "%s", "case": %d, "wandb": %s}\n' \
-  "$status" "$ATTEMPT_ID" "$CASE" "$wandb" >"$RUN_DIR/evidence/receipts/terminal.json"
+python - "$status" "$ATTEMPT_ID" "$CASE" "$wandb" >>"$RUN_DIR/logs/main_ppo.log" <<'PY'
+import json
+import sys
+
+_, status, attempt, case, wandb = sys.argv
+event = dict(event="terminal", exit_code=int(status), attempt=attempt, case=int(case), wandb=json.loads(wandb))
+print("\n[ISOEXEC-VERL-RECEIPT] " + json.dumps(event))
+PY
 exit "$status"

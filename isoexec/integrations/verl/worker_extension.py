@@ -11,21 +11,16 @@ generation for a version only after every worker of its replica has acknowledged
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import time
-from pathlib import Path
 from typing import Any
 
 import torch
 
 from ._compat import verl_module
+from .collector import collect, log_receipt
 
 vLLMColocateWorkerExtension = verl_module("vllm_utils").vLLMColocateWorkerExtension
-
-
-def ack_directory(root: Path, version: int) -> Path:
-    return root / "acks" / f"v{version}"
 
 
 def worker_identity(worker: Any) -> dict[str, Any]:
@@ -77,10 +72,11 @@ class IsoExecWorkerExtension(vLLMColocateWorkerExtension):
         placeholder tokens stay in the distribution the trainer scores as well.
         """
         model = self._isoexec_model()
-        self._isoexec_record({
+        log_receipt({
+            **worker_identity(self),
             "event": "logit_mask_skipped", "tokenizer_vocab": int(vocab_size),
             "banned_token_ids": len(banned_token_ids or ()), "model_class": type(model).__name__,
-        }, "workers.jsonl")
+        })
 
     def isoexec_runtime_identity(self) -> dict[str, Any]:
         """Report the runner, model and import paths this worker actually uses."""
@@ -134,20 +130,9 @@ class IsoExecWorkerExtension(vLLMColocateWorkerExtension):
             # sync compares it with what the training workers bound before the first rollout (schedule.py)
             "attention_schedule": schedule_record(),
         }
-        from .full_distribution import run_root
-
-        directory = ack_directory(run_root(), self._isoexec_version)
-        directory.mkdir(parents=True, exist_ok=True)
-        name = f"replica{ack['replica_rank']}-dp{ack['dp_rank']}-rank{ack['rank']}.json"
-        tmp = directory / f".{name}.tmp"
-        tmp.write_text(json.dumps(ack, sort_keys=True))
-        os.replace(tmp, directory / name)
+        settings = self.model_runner.vllm_config.additional_config["isoexec"]
+        collect("acknowledge", ack, actor_name=settings["collector_name"])
         return ack
 
-    def _isoexec_record(self, payload: dict[str, Any], name: str) -> None:
-        from .full_distribution import append_receipt, run_root
 
-        append_receipt(run_root(), name, {**payload, **worker_identity(self)})
-
-
-__all__ = ["IsoExecWorkerExtension", "ack_directory", "local_parameter_sha256", "worker_identity"]
+__all__ = ["IsoExecWorkerExtension", "local_parameter_sha256", "worker_identity"]

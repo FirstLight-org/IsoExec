@@ -10,6 +10,7 @@ import torch
 
 from isoexec.checks import Refusal
 from isoexec.integrations.verl import full_distribution as fd
+from isoexec.integrations.verl.collector import EvidenceCollector
 
 
 def _rows(n: int, vocab: int, seed: int = 0) -> np.ndarray:
@@ -18,9 +19,8 @@ def _rows(n: int, vocab: int, seed: int = 0) -> np.ndarray:
 
 
 @pytest.fixture
-def root(tmp_path, monkeypatch):
-    monkeypatch.setenv(fd.ENV_VAR, str(tmp_path))
-    return fd.run_root()
+def root(tmp_path):
+    return tmp_path
 
 
 def test_sample_key_separates_prompt_and_response():
@@ -38,6 +38,20 @@ def test_rows_round_trip_by_token_identity_and_version(root):
         fd.read_rows(root, version=1, prompt_ids=[5, 6], response_ids=[7, 8, 9])
     with pytest.raises(fd.RowExchangeRefusal):
         fd.read_rows(root, version=0, prompt_ids=[5], response_ids=[6, 7, 8])
+
+
+def test_collector_routes_rows_without_a_shared_path():
+    collector = EvidenceCollector()
+    rows = _rows(2, 16)
+    key = dict(version=0, prompt_ids=[0], response_ids=[1, 2])
+    collector.publish(**key, rows=rows, request_id="r0")
+    assert collector.read(**key).tobytes() == rows.tobytes()
+    with pytest.raises(fd.RowExchangeRefusal, match="version 1"):
+        collector.read(**{**key, "version": 1})
+    collector.suspend(True, 1)
+    assert collector.is_suspended()
+    collector.suspend(False, 1)
+    assert not collector.is_suspended()
 
 
 def test_republishing_a_key_requires_identical_bytes(root):
@@ -86,7 +100,7 @@ def test_compare_slices_reports_the_first_differing_bit():
     assert result.mismatched_rows == 2 and result.max_abs_diff == pytest.approx(0.5)
 
 
-def _compare_tp_worker(rank, root):
+def _compare_tp_worker(rank, root, queue):
     """Use actual TP collectives, with the model and Megatron placement supplied at the CPU boundary."""
     from datetime import timedelta
     from types import SimpleNamespace
@@ -94,7 +108,15 @@ def _compare_tp_worker(rank, root):
 
     import torch.distributed as dist
 
-    from isoexec.integrations.verl import engine
+    from isoexec.integrations.verl import collector, engine
+
+    events = []
+
+    def local_collect(method, *args, **kwargs):
+        if method == "read":
+            return fd.read_rows(root, **kwargs)
+        assert method == "receipt"
+        events.append(args[0])
 
     dist.init_process_group("gloo", init_method=(root / "rendezvous").as_uri(), world_size=2,
                             rank=rank, timeout=timedelta(seconds=30))
@@ -105,7 +127,8 @@ def _compare_tp_worker(rank, root):
                  "rollout_log_probs": scores[:, 5:6]}
         owner = SimpleNamespace(module=None, _isoexec_optimizer_steps=0)
         compare = getattr(engine.IsoExecMegatronEngine, "_compare_full_rows")
-        with patch.multiple(engine.mpu, get_tensor_model_parallel_group=lambda: dist.group.WORLD,
+        with patch.object(collector, "collect", local_collect), patch.multiple(
+                            engine.mpu, get_tensor_model_parallel_group=lambda: dist.group.WORLD,
                             get_tensor_model_parallel_world_size=lambda: 2, get_tensor_model_parallel_rank=lambda: rank,
                             get_data_parallel_rank=lambda: 0, get_pipeline_model_parallel_rank=lambda: 0):
             for version, reason in enumerate((None, "full_distribution.bits", "finite", "exceeds")):
@@ -128,18 +151,23 @@ def _compare_tp_worker(rank, root):
                             compare(owner, local, torch.tensor([1]), batch, [2], 1.0)
     finally:
         dist.destroy_process_group()
+    queue.put(events)
 
 
 @pytest.mark.usefixtures("verl")
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="needs two CPU Gloo ranks")
 def test_tp_refuses_a_single_bad_slice_on_every_rank_and_records_the_mismatch(root):
+    from multiprocessing import get_context
+
     from torch.multiprocessing.spawn import spawn
 
     from isoexec.integrations.verl.trainer import verify_coverage
 
-    spawn(_compare_tp_worker, args=(root,), nprocs=2, join=True)
-    assert verify_coverage(root, 0) == {"samples": 1, "rows": 1, "vocab": [128]}
-    events = [json.loads(line) for line in (root / "receipts/compare-rank0001.jsonl").read_text().splitlines()]
+    queue = get_context("spawn").SimpleQueue()
+    spawn(_compare_tp_worker, args=(root, queue), nprocs=2, join=True)
+    events = queue.get() + queue.get()
+    compared = [event for event in events if event["version"] == 0]
+    assert verify_coverage(root, 0, compared) == {"samples": 1, "rows": 1, "vocab": [128]}
     mismatch, = [event for event in events if event["version"] == 1]
     assert mismatch["first_token"] == 64 and mismatch["mismatch_count"] == 1
 
@@ -166,16 +194,17 @@ def _publish(root, version, prompt, response, vocab=16):
                          rows=_rows(len(response), vocab, seed=len(prompt)), request_id="r")
 
 
-def _compare_event(root, rank, key, version, columns, vocab_slice, engine_vocab=16, bad=None):
-    fd.append_receipt(root, f"compare-rank{rank:04d}.jsonl", {
+def _compare_event(events, rank, key, version, columns, vocab_slice, engine_vocab=16, bad=None):
+    events.append({
         "event": "compare", "version": version, "key": key, "response_columns": columns,
+        "rows": len(columns), "mismatched_rows": int(bad is not None), "max_abs_diff": 0.0,
         "vocab_slice": list(vocab_slice), "engine_vocab": engine_vocab, "first_bad_row": bad, "rank": rank,
     })
 
 
 @pytest.mark.usefixtures("verl")
 @pytest.mark.parametrize("mismatch", [False, True])
-def test_w1_sync_resamples_and_rescores_without_another_update(root, monkeypatch, mismatch):
+def test_w1_sync_resamples_and_rescores_without_another_update(monkeypatch, mismatch):
     """Run verl's sync and streaming replay hooks with the actor RPCs replaced."""
     from types import SimpleNamespace
     from typing import Any
@@ -196,7 +225,11 @@ def test_w1_sync_resamples_and_rescores_without_another_update(root, monkeypatch
     policy.checkpoint_manager = SimpleNamespace(update_weights=lambda step: events.append(f"sync{step}"),
                                                 sleep_replicas=lambda: events.append("sleep"))
 
-    def acknowledge(path, version, world):
+    store = EvidenceCollector()
+    monkeypatch.setattr(trainer, "collect", lambda method, *args: getattr(store, method)(*args))
+    root = store._rows_root()
+
+    def acknowledge(version, world):
         events.append(f"ack{version}")
         return {"parameter_sha256": {"worker": f"w{version}"}}
 
@@ -213,7 +246,7 @@ def test_w1_sync_resamples_and_rescores_without_another_update(root, monkeypatch
 
     def rescore(self, batch, metrics):
         events.append("rescore")
-        _compare_event(root, 0, batch.keys[0], 1, [0, 1], (0, 16), bad=0 if mismatch else None)
+        _compare_event(store.comparisons, 0, batch.keys[0], 1, [0, 1], (0, 16), bad=0 if mismatch else None)
         return batch
 
     def clear(keys, partition_id):
@@ -230,7 +263,7 @@ def test_w1_sync_resamples_and_rescores_without_another_update(root, monkeypatch
     policy.on_init_end()
     policy._isoexec_record("w0_compare", {"rows": 3})
     policy.global_steps = 1
-    fd.append_receipt(root, "optimizer-rank0000.jsonl", {"rank": 0, "step": 1, "changed": True, "grad_norm": 1.0})
+    store.receipt({"event": "optimizer_step", "rank": 0, "step": 1, "changed": True, "grad_norm": 1.0})
     if mismatch:
         with pytest.raises(Refusal, match="recorded a mismatch"):
             policy.on_step_end()
@@ -249,14 +282,15 @@ def test_coverage_requires_every_row_once_per_tiling_vocabulary_slice(root):
     from isoexec.integrations.verl.trainer import verify_coverage
 
     ref = _publish(root, 0, [1, 2], [3, 4, 5])
-    _compare_event(root, 0, ref["key"], 0, [0, 1, 2], (0, 8))
+    events = []
+    _compare_event(events, 0, ref["key"], 0, [0, 1, 2], (0, 8))
     with pytest.raises(Refusal, match="tile"):
-        verify_coverage(root, 0)
-    _compare_event(root, 1, ref["key"], 0, [0, 2], (8, 16))
+        verify_coverage(root, 0, events)
+    _compare_event(events, 1, ref["key"], 0, [0, 2], (8, 16))
     with pytest.raises(Refusal, match="exactly 1 time"):
-        verify_coverage(root, 0)
-    _compare_event(root, 1, ref["key"], 0, [1], (8, 16))
-    assert verify_coverage(root, 0) == {"samples": 1, "rows": 3, "vocab": [16]}
+        verify_coverage(root, 0, events)
+    _compare_event(events, 1, ref["key"], 0, [1], (8, 16))
+    assert verify_coverage(root, 0, events) == {"samples": 1, "rows": 3, "vocab": [16]}
 
 
 @pytest.mark.usefixtures("verl")
@@ -264,64 +298,66 @@ def test_coverage_refuses_unscored_samples_and_mismatches(root):
     from isoexec.integrations.verl.trainer import verify_coverage
 
     first = _publish(root, 1, [1], [2])
+    events = []
     _publish(root, 1, [9], [8])
-    _compare_event(root, 0, first["key"], 1, [0], (0, 16))
+    _compare_event(events, 0, first["key"], 1, [0], (0, 16))
     with pytest.raises(Refusal, match="missing 1"):
-        verify_coverage(root, 1)
-    _compare_event(root, 2, first["key"], 1, [0], (0, 16), bad=0)
+        verify_coverage(root, 1, events)
+    _compare_event(events, 2, first["key"], 1, [0], (0, 16), bad=0)
     with pytest.raises(Refusal, match="mismatch"):
-        verify_coverage(root, 1)
+        verify_coverage(root, 1, events)
 
 
 @pytest.mark.usefixtures("verl")
-def test_acks_and_optimizer_gates(root):
+def test_acks_and_optimizer_gates(monkeypatch):
+    from isoexec.integrations.verl import trainer
+    from isoexec.integrations.verl.schedule import trainer_schedule
     from isoexec.integrations.verl.trainer import verify_acks, verify_optimizer
-    from isoexec.integrations.verl.worker_extension import ack_directory
 
     from isoexec.ops.attention.target_batch import schedule_record
 
-    directory = ack_directory(root, 0)
-    directory.mkdir(parents=True)
+    acks, schedules, updates = {}, [], []
+    monkeypatch.setattr(trainer, "collect", lambda method, *args: list(acks.values()) if method == "get_acks" else schedules)
 
     def ack(rank, **changed):
-        (directory / f"replica0-dp0-rank{rank}.json").write_text(json.dumps({
+        acks[rank] = {
             "replica_rank": 0, "dp_rank": 0, "rank": rank, "version": 0,
+            "pid": 100 + rank, "tp_rank": rank, "pp_rank": 0, "pcp_rank": 0, "dcp_rank": 0,
             "runner_class": "vllm.v1.worker.gpu.model_runner.GPUModelRunner", "parameter_sha256": f"h{rank}",
             "attention_schedule": schedule_record(), **changed,
-        }))
+        }
 
     for rank in range(2):
         ack(rank)
     # the training workers have not recorded the schedule they bound: the engines cannot be shown to match them
     with pytest.raises(Refusal, match="attention_schedule.missing: 2 training workers"):
-        verify_acks(root, 0, 2)
-    from isoexec.integrations.verl.schedule import record_trainer_schedule
+        verify_acks(0, 2)
 
     for rank in range(2):
-        record_trainer_schedule(root, rank)
-    assert verify_acks(root, 0, 2)["workers"] == 2
+        schedules.append(trainer_schedule(rank))
+    assert verify_acks(0, 2)["workers"] == 2
     with pytest.raises(Refusal):
-        verify_acks(root, 0, 4)
+        verify_acks(0, 4)
     # an engine worker that bound another attention schedule (another target batch) is refused at the sync
     other = schedule_record()
     other["mla_sm100"] = {**other["mla_sm100"], "target_batch": 64, "seg_tokens": 5120}
     ack(1, attention_schedule=other)
     with pytest.raises(Refusal, match="attention_schedule.mla_sm100.seg_tokens.*rank 1"):
-        verify_acks(root, 0, 2)
+        verify_acks(0, 2)
     ack(1, attention_schedule=None)
     with pytest.raises(Refusal, match="attention_schedule.missing"):
-        verify_acks(root, 0, 2)
+        verify_acks(0, 2)
     ack(1)
     for rank in range(2):
-        fd.append_receipt(root, f"optimizer-rank{rank:04d}.jsonl", {
+        updates.append({
             "event": "optimizer_step", "step": 1, "grad_norm": 1.5, "changed": True, "rank": rank,
         })
-    assert verify_optimizer(root, 2) == {"ranks": 2, "grad_norm": [1.5]}
-    fd.append_receipt(root, "optimizer-rank0000.jsonl", {
+    assert verify_optimizer(updates, 2) == {"ranks": 2, "grad_norm": [1.5]}
+    updates.append({
         "event": "optimizer_step", "step": 2, "grad_norm": 1.0, "changed": True, "rank": 0,
     })
     with pytest.raises(Refusal, match="exactly one"):
-        verify_optimizer(root, 2)
+        verify_optimizer(updates, 2)
 
 
 @pytest.mark.usefixtures("verl")
@@ -329,29 +365,33 @@ def test_coverage_counts_identical_samples_once_each(root):
     from isoexec.integrations.verl.trainer import verify_coverage
 
     rows = _rows(2, 16, seed=7)
+    events = []
     for request in ("a", "b"):
         ref = fd.write_rows(root, version=0, prompt_ids=[1, 2], response_ids=[3, 4], rows=rows, request_id=request)
-    _compare_event(root, 0, ref["key"], 0, [0, 1], (0, 16))
+    _compare_event(events, 0, ref["key"], 0, [0, 1], (0, 16))
     with pytest.raises(Refusal, match="exactly 2 time"):
-        verify_coverage(root, 0)
-    _compare_event(root, 1, ref["key"], 0, [0, 1], (0, 16))
-    assert verify_coverage(root, 0) == {"samples": 2, "rows": 4, "vocab": [16]}
+        verify_coverage(root, 0, events)
+    _compare_event(events, 1, ref["key"], 0, [0, 1], (0, 16))
+    assert verify_coverage(root, 0, events) == {"samples": 2, "rows": 4, "vocab": [16]}
 
 
-def test_receipt_requires_census_from_every_acknowledged_worker(tmp_path):
+@pytest.mark.parametrize("truncated", [False, True])
+def test_receipt_requires_census_from_every_acknowledged_worker(tmp_path, truncated):
     import subprocess
     import sys
     from pathlib import Path
 
     run = tmp_path / "run"
-    receipts, acks, logs = run / "evidence" / "receipts", run / "evidence" / "acks" / "v1", run / "logs"
-    for directory in (receipts, acks, logs):
-        directory.mkdir(parents=True)
-    (receipts / "terminal.json").write_text(json.dumps({"exit_code": 0}))
-    for rank in range(4):
-        (acks / f"replica0-dp0-rank{rank}.json").write_text(json.dumps({"pid": 100 + rank, "pp_rank": 0, "version": 1}))
-    lines = [f"[ISOEXEC-V2-CUDAGRAPH] pid=100 captures=3 replays=8",
-             f"[ISOEXEC-SAMPLER-LOGPROBS-V2] pid=100 hook: calls=4 full_rows=9 rowinv_owned=4 incumbent=0 partial=0"]
+    logs = run / "logs"
+    logs.mkdir(parents=True)
+    sync = {"event": "w1_sync", "workers": 4, "runner_classes": [],
+            "acks": [{"pid": 100 + rank, "pp_rank": 0, "version": 1} for rank in range(4)]}
+    lines = ["(TaskRunner pid=12) [ISOEXEC-VERL-RECEIPT] " + json.dumps(sync),
+             '[ISOEXEC-VERL-RECEIPT] {"event":"terminal","exit_code":0}',
+             "[ISOEXEC-V2-CUDAGRAPH] pid=100 captures=3 replays=8",
+             "[ISOEXEC-SAMPLER-LOGPROBS-V2] pid=100 hook: calls=4 full_rows=9 rowinv_owned=4 incumbent=0 partial=0"]
+    if truncated:
+        lines.append('[ISOEXEC-VERL-RECEIPT] {"event":"mismatch"')
     (logs / "main_ppo.log").write_text("\n".join(lines))
     script = Path(__file__).resolve().parents[4] / "examples" / "verl_mrv2" / "collect_receipt.py"
     out = tmp_path / "receipt.json"
@@ -359,6 +399,10 @@ def test_receipt_requires_census_from_every_acknowledged_worker(tmp_path):
                    capture_output=True)
     receipt = json.loads(out.read_text())
     assert receipt["passed"] is False
+    if truncated:
+        assert receipt["items"]["structured_logs"]["status"] == "fail"
+    assert receipt["items"]["terminal_exit_zero"]["status"] == "pass"
+    assert receipt["items"]["train_inference_mismatch"]["status"] == "missing"
     assert receipt["items"]["cuda_graph_capture_replay"]["status"] == "missing"
     assert receipt["items"]["cuda_graph_capture_replay"]["detail"]["missing_pids"] == ["101", "102", "103"]
 

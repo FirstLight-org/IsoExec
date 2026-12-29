@@ -1,7 +1,5 @@
 """CPU checks for the N-step IsoExec verl trainer: optimizer receipts per step, config switch, validator."""
 
-import json
-
 import pytest
 from omegaconf import OmegaConf
 
@@ -9,56 +7,57 @@ from isoexec.checks import Refusal
 from isoexec.integrations.verl import config as iso_config
 
 
-def _write(root, rank, steps, *, changed=True):
-    receipts = root / "receipts"
-    receipts.mkdir(parents=True, exist_ok=True)
-    with open(receipts / f"optimizer-rank{rank:04d}.jsonl", "a") as handle:
-        for step in steps:
-            handle.write(json.dumps({"event": "optimizer_step", "step": step, "rank": rank, "grad_norm": 0.5,
-                                     "changed": changed}) + "\n")
+@pytest.fixture
+def receipts():
+    return []
+
+
+def _write(events, rank, steps, *, changed=True):
+    events.extend({"event": "optimizer_step", "step": step, "rank": rank, "grad_norm": 0.5,
+                   "changed": changed} for step in steps)
 
 
 @pytest.mark.usefixtures("verl")
-def test_two_updates_per_step_are_counted_per_window(tmp_path):
+def test_two_updates_per_step_are_counted_per_window(receipts):
     from isoexec.integrations.verl.trainer import verify_optimizer_steps
 
     for rank in range(4):
-        _write(tmp_path, rank, [1, 2, 3, 4])
-    assert verify_optimizer_steps(tmp_path, 4, 1, 2)["updates"] == 2
-    assert verify_optimizer_steps(tmp_path, 4, 3, 4)["updates"] == 2
+        _write(receipts, rank, [1, 2, 3, 4])
+    assert verify_optimizer_steps(receipts, 4, 1, 2)["updates"] == 2
+    assert verify_optimizer_steps(receipts, 4, 3, 4)["updates"] == 2
     with pytest.raises(Refusal):
-        verify_optimizer_steps(tmp_path, 4, 5, 6)
+        verify_optimizer_steps(receipts, 4, 5, 6)
 
 
 @pytest.mark.usefixtures("verl")
-def test_a_missing_rank_update_is_refused(tmp_path):
+def test_a_missing_rank_update_is_refused(receipts):
     from isoexec.integrations.verl.trainer import verify_optimizer_steps
 
     for rank in range(3):
-        _write(tmp_path, rank, [1, 2])
-    _write(tmp_path, 3, [1])
+        _write(receipts, rank, [1, 2])
+    _write(receipts, 3, [1])
     with pytest.raises(Refusal):
-        verify_optimizer_steps(tmp_path, 4, 1, 2)
+        verify_optimizer_steps(receipts, 4, 1, 2)
 
 
 @pytest.mark.usefixtures("verl")
-def test_a_duplicate_receipt_cannot_replace_a_missing_minibatch(tmp_path):
+def test_a_duplicate_receipt_cannot_replace_a_missing_minibatch(receipts):
     from isoexec.integrations.verl.trainer import verify_optimizer_steps
 
-    _write(tmp_path, 0, [1, 1])
+    _write(receipts, 0, [1, 1])
     with pytest.raises(Refusal, match="expected updates"):
-        verify_optimizer_steps(tmp_path, 1, 1, 2)
+        verify_optimizer_steps(receipts, 1, 1, 2)
 
 
 @pytest.mark.usefixtures("verl")
-def test_an_unchanged_minibatch_still_requires_a_change_over_the_step(tmp_path):
+def test_an_unchanged_minibatch_still_requires_a_change_over_the_step(receipts):
     from isoexec.integrations.verl.trainer import verify_optimizer_steps
 
-    _write(tmp_path, 0, [1], changed=False)
-    _write(tmp_path, 0, [2])
-    assert verify_optimizer_steps(tmp_path, 1, 1, 2)["updates"] == 2
+    _write(receipts, 0, [1], changed=False)
+    _write(receipts, 0, [2])
+    assert verify_optimizer_steps(receipts, 1, 1, 2)["updates"] == 2
     with pytest.raises(Refusal, match="no parameter change"):
-        verify_optimizer_steps(tmp_path, 1, 1, 1)
+        verify_optimizer_steps(receipts, 1, 1, 1)
 
 
 def _base_config(**isoexec):
@@ -70,6 +69,21 @@ def _base_config(**isoexec):
         "actor_rollout_ref": {"model": {}, "actor": {"ppo_mini_batch_size": 64, "ppo_epochs": 1},
                               "rollout": {"engine_kwargs": {"vllm": {}}}},
     })
+
+
+def test_collector_isolates_replicas_and_retires_completed_updates():
+    from isoexec.integrations.verl.collector import EvidenceCollector
+
+    collector = EvidenceCollector()
+    for version in (0, 1):
+        for rank in (0, 1):
+            collector.acknowledge(dict(version=version, replica_rank=rank, dp_rank=0, rank=0))
+    collector.receipt({"event": "optimizer_step", "step": 1})
+    assert [ack["replica_rank"] for ack in collector.get_acks(0, 1)] == [1]
+    assert collector.updates() == [{"event": "optimizer_step", "step": 1}]
+    collector.receipt(dict(event="step_complete", weight_version=1, updates=1))
+    assert not collector.get_acks(0) and not collector.updates()
+    assert len(collector.get_acks(1)) == 2
 
 
 def test_multi_step_switch_keeps_validation_and_selects_the_multistep_trainer():
@@ -224,7 +238,7 @@ def test_sampled_agreement_refuses_empty_mask():
     (2, 1, 8, 8, 2),
 ])
 def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
-    tmp_path, monkeypatch, mini, epochs, rows, padded, updates,
+    receipts, monkeypatch, mini, epochs, rows, padded, updates,
 ):
     from types import SimpleNamespace
     from typing import Any
@@ -234,7 +248,7 @@ def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
     from tensordict import TensorDict
     from verl.utils.tensor.tensordict_utils import make_iterator
 
-    from isoexec.integrations.verl import full_distribution as fd, trainer
+    from isoexec.integrations.verl import trainer
     from isoexec.integrations.verl.tests.test_verl_enable_flag_cpu import _compose
 
     cfg = _compose("model_engine=megatron", "isoexec.enable=true", "trainer.n_gpus_per_node=2",
@@ -243,10 +257,11 @@ def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
                    "actor_rollout_ref.actor.use_dynamic_bsz=true", f"actor_rollout_ref.actor.ppo_epochs={epochs}",
                    f"actor_rollout_ref.actor.ppo_mini_batch_size={mini}")
     iso_config.apply(cfg)
+    monkeypatch.setattr(trainer, "start_collector", lambda: None)
+    monkeypatch.setattr(trainer, "collect", lambda method, *args: receipts if method == "updates" else None)
     policy: Any = trainer.IsoExecPPOTrainerSyncMultiStep(config=cfg)
     policy.global_steps, policy.timing_raw = 1, {}
     policy.tokenizer = SimpleNamespace(eos_token_id=0)
-    monkeypatch.setenv(fd.ENV_VAR, str(tmp_path))
     monkeypatch.setattr(tq, "kv_batch_get", lambda **kw: [{}])
     monkeypatch.setattr(tq, "kv_batch_put", lambda **kw: None)
 
@@ -260,7 +275,7 @@ def test_regular_trainer_counts_balanced_minibatches_before_one_sync(
                                     seed=info["seed"] + rank, dataloader_kwargs=info["dataloader_kwargs"])
             steps = [step for step, _ in enumerate(batches, 1)]
             assert len(steps) == updates
-            _write(tmp_path, rank, steps)
+            _write(receipts, rank, steps)
         return {"metrics": {"mfu": [0.]}}
 
     policy.actor_rollout_wg = SimpleNamespace(update_actor=update_actor, _dispatch_info={

@@ -210,10 +210,10 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         self.module = self._build_megatron_module()
         # This process computes the trainer forward: record the attention schedule it bound, for the comparison
         # with the engine workers at every weight sync (schedule.py).
-        from .full_distribution import run_root
-        from .schedule import record_trainer_schedule
+        from .collector import collect
+        from .schedule import trainer_schedule
 
-        record_trainer_schedule(run_root(), torch.distributed.get_rank())
+        collect("schedule", trainer_schedule(torch.distributed.get_rank()))
         self._warm_owner_extensions()
         from isoexec.core.local_memory import stack_limit
 
@@ -266,7 +266,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
     def optimizer_step(self):
         from isoexec.runtimes.megatron.optimizer import finish_native_optimizer_step
 
-        from .full_distribution import append_receipt, run_root
+        from .collector import collect
 
         # One digest per weight version: the weights change only here (native checkpoint restore is refused
         # above), so the previous update's "after" IS this update's "before". ISOEXEC_OPTIMIZER_DIGEST_BEFORE=1
@@ -287,7 +287,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
         self._isoexec_optimizer_steps += 1
         after = parameter_fingerprint(self.module)
         self._isoexec_last_digest = after
-        append_receipt(run_root(), f"optimizer-rank{torch.distributed.get_rank():04d}.jsonl", {
+        collect("receipt", {
             "event": "optimizer_step", "step": self._isoexec_optimizer_steps, "grad_norm": grad,
             "num_zeros_in_grad": None if num_zeros is None else int(num_zeros),
             "parameter_sha256_before": before, "parameter_sha256_after": after,
@@ -422,7 +422,8 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
     def _compare_full_rows(self, packed_logits, source, batch, lengths, temperature):
         from . import full_distribution as fd
 
-        root = fd.run_root()
+        from .collector import collect
+
         # The trainer names the weight version it rescored (one sync per training step, which may hold
         # several optimizer updates); without it, one update per step makes the two counts equal.
         version = tu.get_non_tensor_data(batch, key="isoexec_weight_version", default=None)
@@ -461,7 +462,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
             # Reading and slicing the engine rows must succeed everywhere before the
             # trainer normalizes its logits across TP.
             with fd.check_tp_slices(group, packed_logits.device):
-                rows = fd.read_rows(root, version=version, prompt_ids=prompt, response_ids=completion)
+                rows = collect("read", version=version, prompt_ids=prompt, response_ids=completion)
                 if rows.shape[1] < vocab_end:
                     raise Refusal(f"full_distribution: trainer vocabulary slice [{vocab_start}, {vocab_end}) exceeds "
                                   f"engine vocabulary {rows.shape[1]}")
@@ -475,7 +476,6 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
                                       f"for sample {key}")
                 selected_logits = packed_logits[slot_index].contiguous()
 
-            receipt = f"compare-rank{rank:04d}.jsonl"
             with fd.check_tp_slices(group, packed_logits.device):
                 trainer = _trainer_full_rows(self.module, selected_logits, vocab_start, vocab_end, group, temperature)
                 result = fd.compare_slices(trainer, engine, vocab_start=vocab_start)
@@ -491,7 +491,7 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
                     "pp_rank": mpu.get_pipeline_model_parallel_rank(), "dp_rank": mpu.get_data_parallel_rank(),
                 }
                 if result.first_bad_row is not None:
-                    fd.append_receipt(root, receipt, {**event, "trainer_stats": None, "engine_stats": None})
+                    collect("receipt", {**event, "trainer_stats": None, "engine_stats": None})
                     raise Refusal(
                         f"full_distribution.bits: version={version} sample={key} "
                         f"row={column_index[result.first_bad_row]} token={result.first_token} "
@@ -504,8 +504,8 @@ class IsoExecMegatronEngine(MegatronEngineWithLMHead):
             with fd.check_tp_slices(group, packed_logits.device):
                 engine_stats = (fd.row_stats(torch.from_numpy(rows[column_index].copy()).to(trainer.device))
                                 if tp_rank == 0 else None)
-                fd.append_receipt(root, receipt, {**event, "trainer_stats": vars(trainer_stats),
-                                                 "engine_stats": None if engine_stats is None else vars(engine_stats)})
+                collect("receipt", {**event, "trainer_stats": vars(trainer_stats),
+                                    "engine_stats": None if engine_stats is None else vars(engine_stats)})
 
 
 def select_response_slots(source: torch.Tensor, lengths: list[int], response_lengths: list[int]):
